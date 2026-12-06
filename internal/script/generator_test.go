@@ -203,11 +203,11 @@ func TestGeneratorGenerateHappyPath(t *testing.T) {
 		if payload.Model != genTestModel {
 			t.Errorf("attempt %d: model = %q, want %q", attempt, payload.Model, genTestModel)
 		}
-		if payload.Temperature != 0.35 {
-			t.Errorf("attempt %d: temperature = %v, want 0.35", attempt, payload.Temperature)
+		if payload.Temperature != DefaultTemperature {
+			t.Errorf("attempt %d: temperature = %v, want %v", attempt, payload.Temperature, DefaultTemperature)
 		}
-		if payload.MaxTokens != 1400 {
-			t.Errorf("attempt %d: max_tokens = %d, want 1400", attempt, payload.MaxTokens)
+		if payload.MaxTokens != DefaultMaxTokens {
+			t.Errorf("attempt %d: max_tokens = %d, want %d", attempt, payload.MaxTokens, DefaultMaxTokens)
 		}
 		if len(payload.Messages) != 2 {
 			t.Errorf("attempt %d: len(messages) = %d, want 2", attempt, len(payload.Messages))
@@ -215,8 +215,8 @@ func TestGeneratorGenerateHappyPath(t *testing.T) {
 		enableThinking, ok := payload.ChatTemplateKwargs["enable_thinking"]
 		if !ok {
 			t.Errorf("attempt %d: chat_template_kwargs missing enable_thinking", attempt)
-		} else if enableThinking != false {
-			t.Errorf("attempt %d: enable_thinking = %v, want false", attempt, enableThinking)
+		} else if enableThinking != DefaultEnableThinking {
+			t.Errorf("attempt %d: enable_thinking = %v, want %v", attempt, enableThinking, DefaultEnableThinking)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -227,6 +227,9 @@ func TestGeneratorGenerateHappyPath(t *testing.T) {
 	defer server.Close()
 
 	generator := genTestNewGenerator(t, server.URL, WithAPIKey(genTestAPIKey))
+	if got := generator.EnableThinking(); got != DefaultEnableThinking {
+		t.Errorf("EnableThinking() = %v, want %v", got, DefaultEnableThinking)
+	}
 	script, err := generator.Generate(context.Background(), genTestRequest())
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -289,6 +292,99 @@ func TestGeneratorGenerateHappyPath(t *testing.T) {
 		}
 		if stored != "" {
 			t.Errorf("Authorization = %q, want empty", stored)
+		}
+	})
+}
+
+// TestGenerator_WithEnableThinking verifies the Qwen3 reasoning toggle.
+//
+// Pre-conditions: none; the test owns its httptest servers and generators.
+// Post-conditions: for each configuration the Generator getter
+// EnableThinking and the outbound chat_template_kwargs.enable_thinking value
+// both match the expected setting, covering the DefaultEnableThinking default,
+// an explicit WithEnableThinking(false) override and an explicit
+// WithEnableThinking(true) override. A nil receiver must also report
+// DefaultEnableThinking without panicking.
+func TestGenerator_WithEnableThinking(t *testing.T) {
+	t.Parallel()
+
+	validBody := genTestMarshalScript(t, genTestValidScript(5, 6))
+
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantGet bool
+		wantSet bool
+	}{
+		{name: "default_enabled", opts: nil, wantGet: DefaultEnableThinking, wantSet: DefaultEnableThinking},
+		{name: "explicitly_disabled", opts: []Option{WithEnableThinking(false)}, wantGet: false, wantSet: false},
+		{name: "explicitly_enabled", opts: []Option{WithEnableThinking(true)}, wantGet: true, wantSet: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				attempts  int32
+				gotToggle atomic.Value
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&attempts, 1)
+
+				var payload genTestChatRequest
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request body: %v", err)
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				enableThinking, ok := payload.ChatTemplateKwargs["enable_thinking"]
+				if !ok {
+					t.Error("chat_template_kwargs missing enable_thinking")
+				} else {
+					gotToggle.Store(enableThinking)
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				if _, err := w.Write(wrapVLLMContent(t, validBody)); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}))
+			defer server.Close()
+
+			opts := append([]Option{WithAPIKey(genTestAPIKey)}, tc.opts...)
+			generator := genTestNewGenerator(t, server.URL, opts...)
+			if got := generator.EnableThinking(); got != tc.wantGet {
+				t.Errorf("EnableThinking() = %v, want %v", got, tc.wantGet)
+			}
+
+			script, err := generator.Generate(context.Background(), genTestRequest())
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if script == nil {
+				t.Fatal("Generate: returned nil script")
+			}
+			if got := atomic.LoadInt32(&attempts); got != 1 {
+				t.Errorf("requests = %d, want 1", got)
+			}
+
+			stored, ok := gotToggle.Load().(bool)
+			if !ok {
+				t.Fatal("chat_template_kwargs enable_thinking was never captured as a bool")
+			}
+			if stored != tc.wantSet {
+				t.Errorf("chat_template_kwargs enable_thinking = %v, want %v", stored, tc.wantSet)
+			}
+		})
+	}
+
+	t.Run("nil_receiver_reports_default", func(t *testing.T) {
+		t.Parallel()
+
+		var nilGenerator *Generator
+		if got := nilGenerator.EnableThinking(); got != DefaultEnableThinking {
+			t.Errorf("(*Generator)(nil).EnableThinking() = %v, want %v", got, DefaultEnableThinking)
 		}
 	})
 }

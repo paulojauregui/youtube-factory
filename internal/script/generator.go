@@ -27,8 +27,12 @@ import (
 // Post-conditions:
 //   - DefaultVLLMURL is the cluster-internal base URL of the vLLM service.
 //   - DefaultVLLMModel is the served model name requested in the payload.
-//   - DefaultTemperature and DefaultMaxTokens are the sampling defaults sent in
-//     every chat completion request.
+//   - DefaultEnableThinking is the default Qwen3 reasoning toggle sent in every
+//     chat completion request.
+//   - DefaultTemperature is the default sampling temperature sent in every chat
+//     completion request.
+//   - DefaultMaxTokens is the default completion token budget sent in every
+//     chat completion request.
 //   - DefaultMaxRepairAttempts bounds the number of post-validation repair
 //     round-trips after the initial generation attempt.
 //   - DefaultMaxResponseBytes caps the number of response bytes read from the
@@ -39,10 +43,12 @@ const (
 	DefaultVLLMURL = "http://vllm-dgx.ai-infra.svc.cluster.local:8000"
 	// DefaultVLLMModel is the default served model identifier.
 	DefaultVLLMModel = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+	// DefaultEnableThinking is the default Qwen3 reasoning toggle sent in every chat completion request.
+	DefaultEnableThinking = true
 	// DefaultTemperature is the default sampling temperature.
-	DefaultTemperature = 0.35
+	DefaultTemperature = 0.6
 	// DefaultMaxTokens is the default completion token budget.
-	DefaultMaxTokens = 1400
+	DefaultMaxTokens = 8192
 	// DefaultMaxRepairAttempts is the default number of repair retries
 	// performed after the initial generation attempt fails validation.
 	DefaultMaxRepairAttempts = 2
@@ -82,14 +88,15 @@ const (
 //   - None: compile-time durations.
 //
 // Post-conditions:
-//   - The overall client timeout exceeds ResponseHeaderTimeout so that slow
-//     bodies are still bounded.
+//   - networkResponseHeaderTimeout is 180s and networkClientTimeout is 210s, so
+//     the overall client timeout exceeds ResponseHeaderTimeout and slow bodies
+//     are still bounded.
 const (
 	networkDialTimeout           = 2 * time.Second
 	networkTLSHandshakeTimeout   = 5 * time.Second
-	networkResponseHeaderTimeout = 60 * time.Second
+	networkResponseHeaderTimeout = 180 * time.Second
 	networkIdleConnTimeout       = 90 * time.Second
-	networkClientTimeout         = 75 * time.Second
+	networkClientTimeout         = 210 * time.Second
 )
 
 // Sentinel errors reported by the generator. Callers match them with
@@ -492,7 +499,8 @@ type chatMessage struct {
 //
 // Post-conditions:
 //   - Encoding emits model, messages, temperature, max_tokens and
-//     chat_template_kwargs.enable_thinking=false.
+//     chat_template_kwargs.enable_thinking, where chat_template_kwargs.enable_thinking
+//     reflects the Generator's configured enableThinking setting.
 type chatRequest struct {
 	Model              string         `json:"model"`
 	Messages           []chatMessage  `json:"messages"`
@@ -674,6 +682,7 @@ type generatorOptions struct {
 	temperature       float64
 	maxTokens         int
 	maxResponseBytes  int64
+	enableThinking    bool
 }
 
 // Option customises a Generator at construction time.
@@ -772,6 +781,19 @@ func WithMaxResponseBytes(n int64) Option {
 	}
 }
 
+// WithEnableThinking overrides the Qwen3 reasoning toggle sent in chat_template_kwargs.
+//
+// Pre-conditions:
+//   - None: both true and false are valid values.
+//
+// Post-conditions:
+//   - Sets enableThinking to enabled for all requests issued by the constructed Generator.
+func WithEnableThinking(enabled bool) Option {
+	return func(o *generatorOptions) {
+		o.enableThinking = enabled
+	}
+}
+
 // Generator calls the vLLM OpenAI-compatible chat completions endpoint and
 // turns Qwen3.8 output into a validated ShortScript.
 //
@@ -793,6 +815,7 @@ type Generator struct {
 	temperature       float64
 	maxTokens         int
 	maxResponseBytes  int64
+	enableThinking    bool
 }
 
 // NewGenerator builds a validated Generator for the given vLLM configuration.
@@ -807,9 +830,11 @@ type Generator struct {
 //   - On success err is nil and Endpoint() and Model() return the resolved
 //     values; Endpoint() ends with ChatCompletionsPath.
 //   - On failure the returned Generator is nil and err wraps ErrInvalidInput.
+//   - enableThinking defaults to DefaultEnableThinking unless overridden by
+//     WithEnableThinking.
 //   - When no HTTP client was supplied, a hardened default client is used with
-//     dial 2s, TLS handshake 5s, response header 60s, idle connection 90s and
-//     overall timeout 75s.
+//     dial 2s, TLS handshake 5s, response header 180s, idle connection 90s and
+//     overall timeout 210s.
 func NewGenerator(cfg config.VLLMConfig, opts ...Option) (*Generator, error) {
 	endpoint, err := resolveEndpoint(cfg.URL)
 	if err != nil {
@@ -827,6 +852,7 @@ func NewGenerator(cfg config.VLLMConfig, opts ...Option) (*Generator, error) {
 		temperature:       DefaultTemperature,
 		maxTokens:         DefaultMaxTokens,
 		maxResponseBytes:  DefaultMaxResponseBytes,
+		enableThinking:    DefaultEnableThinking,
 	}
 	for _, opt := range opts {
 		if opt == nil {
@@ -863,6 +889,7 @@ func NewGenerator(cfg config.VLLMConfig, opts ...Option) (*Generator, error) {
 		temperature:       o.temperature,
 		maxTokens:         o.maxTokens,
 		maxResponseBytes:  o.maxResponseBytes,
+		enableThinking:    o.enableThinking,
 	}, nil
 }
 
@@ -917,8 +944,8 @@ func resolveEndpoint(rawURL string) (string, error) {
 //
 // Post-conditions:
 //   - The returned client has a cloned transport carrying dial 2s, TLS
-//     handshake 5s, response header 60s and idle connection 90s timeouts, and
-//     an overall client timeout of 75s.
+//     handshake 5s, response header 180s and idle connection 90s timeouts, and
+//     an overall client timeout of 210s.
 func defaultHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{
@@ -961,6 +988,21 @@ func (g *Generator) Model() string {
 		return ""
 	}
 	return g.model
+}
+
+// EnableThinking reports whether Qwen3 thinking mode is enabled by default for requests.
+//
+// Pre-conditions:
+//   - g may be nil; nil receiver returns DefaultEnableThinking safely.
+//
+// Post-conditions:
+//   - Returns the configured enableThinking boolean (DefaultEnableThinking unless overridden
+//     via WithEnableThinking).
+func (g *Generator) EnableThinking() bool {
+	if g == nil {
+		return DefaultEnableThinking
+	}
+	return g.enableThinking
 }
 
 // Generate produces one validated ShortScript from the topic and summary.
@@ -1066,7 +1108,7 @@ func (g *Generator) completeOnce(ctx context.Context, messages []chatMessage) (s
 		Model:    g.model,
 		Messages: messages,
 		//nolint:misspell // field name is part of the vLLM wire contract.
-		ChatTemplateKwargs: map[string]any{"enable_thinking": false},
+		ChatTemplateKwargs: map[string]any{"enable_thinking": g.enableThinking},
 	}
 	payload.Temperature = g.temperature
 	payload.MaxTokens = g.maxTokens
