@@ -48,7 +48,7 @@ const (
 	// DefaultTemperature is the default sampling temperature.
 	DefaultTemperature = 0.6
 	// DefaultMaxTokens is the default completion token budget.
-	DefaultMaxTokens = 8192
+	DefaultMaxTokens = 32768
 	// DefaultMaxRepairAttempts is the default number of repair retries
 	// performed after the initial generation attempt fails validation.
 	DefaultMaxRepairAttempts = 2
@@ -88,15 +88,15 @@ const (
 //   - None: compile-time durations.
 //
 // Post-conditions:
-//   - networkResponseHeaderTimeout is 180s and networkClientTimeout is 210s, so
+//   - networkResponseHeaderTimeout is 600s and networkClientTimeout is 630s, so
 //     the overall client timeout exceeds ResponseHeaderTimeout and slow bodies
 //     are still bounded.
 const (
 	networkDialTimeout           = 2 * time.Second
 	networkTLSHandshakeTimeout   = 5 * time.Second
-	networkResponseHeaderTimeout = 180 * time.Second
+	networkResponseHeaderTimeout = 600 * time.Second
 	networkIdleConnTimeout       = 90 * time.Second
-	networkClientTimeout         = 210 * time.Second
+	networkClientTimeout         = 630 * time.Second
 )
 
 // Sentinel errors reported by the generator. Callers match them with
@@ -833,8 +833,8 @@ type Generator struct {
 //   - enableThinking defaults to DefaultEnableThinking unless overridden by
 //     WithEnableThinking.
 //   - When no HTTP client was supplied, a hardened default client is used with
-//     dial 2s, TLS handshake 5s, response header 180s, idle connection 90s and
-//     overall timeout 210s.
+//     dial 2s, TLS handshake 5s, response header 600s, idle connection 90s and
+//     overall timeout 630s.
 func NewGenerator(cfg config.VLLMConfig, opts ...Option) (*Generator, error) {
 	endpoint, err := resolveEndpoint(cfg.URL)
 	if err != nil {
@@ -944,8 +944,8 @@ func resolveEndpoint(rawURL string) (string, error) {
 //
 // Post-conditions:
 //   - The returned client has a cloned transport carrying dial 2s, TLS
-//     handshake 5s, response header 180s and idle connection 90s timeouts, and
-//     an overall client timeout of 210s.
+//     handshake 5s, response header 600s and idle connection 90s timeouts, and
+//     an overall client timeout of 630s.
 func defaultHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{

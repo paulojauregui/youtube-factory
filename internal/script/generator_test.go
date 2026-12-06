@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/paulojauregui/youtube-factory/internal/config"
 )
@@ -166,6 +167,51 @@ func genTestRequest() GenerateRequest {
 		Summary:     genTestSummary,
 		Niche:       genTestNiche,
 		BrandTokens: nil,
+	}
+}
+
+// TestGenerator_DefaultBudgetsAndHTTPTimeouts pins the default completion
+// budget and the hardened default HTTP client timeouts.
+//
+// Pre-conditions: none; the test builds its own Generator through
+// NewGenerator without a WithHTTPClient override, so the default transport and
+// the documented timeout constants are exercised.
+//
+// Post-conditions: DefaultMaxTokens equals 32768; the constructed Generator
+// carries maxTokens 32768, a non-nil httpClient whose overall Timeout is 630s,
+// and an *http.Transport whose ResponseHeaderTimeout is 600s, so the overall
+// client timeout stays strictly above the response header timeout.
+func TestGenerator_DefaultBudgetsAndHTTPTimeouts(t *testing.T) {
+	t.Parallel()
+
+	if got, want := DefaultMaxTokens, 32768; got != want {
+		t.Errorf("DefaultMaxTokens = %d, want %d", got, want)
+	}
+
+	g, err := NewGenerator(config.VLLMConfig{URL: "http://localhost:8000", Model: genTestModel})
+	if err != nil {
+		t.Fatalf("NewGenerator: %v", err)
+	}
+	if g == nil {
+		t.Fatal("NewGenerator: returned nil generator")
+	}
+
+	if got, want := g.maxTokens, 32768; got != want {
+		t.Errorf("g.maxTokens = %d, want %d", got, want)
+	}
+	if g.httpClient == nil {
+		t.Fatal("g.httpClient = nil, want hardened default client")
+	}
+	if got, want := g.httpClient.Timeout, 630*time.Second; got != want {
+		t.Errorf("g.httpClient.Timeout = %v, want %v", got, want)
+	}
+
+	tr, ok := g.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("g.httpClient.Transport type = %T, want *http.Transport", g.httpClient.Transport)
+	}
+	if got, want := tr.ResponseHeaderTimeout, 600*time.Second; got != want {
+		t.Errorf("ResponseHeaderTimeout = %v, want %v", got, want)
 	}
 }
 
