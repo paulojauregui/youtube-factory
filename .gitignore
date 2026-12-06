@@ -1,0 +1,15 @@
+.agy-milestones-state.json
+milestones.json
+*.log
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+bin/
+dist/
+coverage.out
+*backup*.yaml

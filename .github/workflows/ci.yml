@@ -1,0 +1,171 @@
+name: CI & Multi-Arch Build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      tts: ${{ steps.filter.outputs.tts }}
+      image: ${{ steps.filter.outputs.image }}
+      video: ${{ steps.filter.outputs.video }}
+      aligner: ${{ steps.filter.outputs.aligner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            go:
+              - 'go.mod'
+              - 'go.sum'
+              - 'cmd/**'
+              - 'internal/**'
+              - 'Dockerfile.cpu-worker'
+              - 'Dockerfile.gpu-worker'
+              - 'Dockerfile.dashboard'
+            tts:
+              - 'ml/tts/**'
+            image:
+              - 'ml/image/**'
+            video:
+              - 'ml/video/**'
+            aligner:
+              - 'ml/aligner/**'
+
+  go-test:
+    needs: changes
+    if: needs.changes.outputs.go == 'true' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          check-latest: true
+      - name: Check Go module presence
+        id: gomod
+        run: |
+          if [ -f go.mod ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Verify formatting, vet, and race tests
+        if: steps.gomod.outputs.exists == 'true'
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -v -race -cover ./...
+
+  python-test:
+    needs: changes
+    if: >-
+      needs.changes.outputs.tts == 'true' ||
+      needs.changes.outputs.image == 'true' ||
+      needs.changes.outputs.video == 'true' ||
+      needs.changes.outputs.aligner == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [tts, image, video, aligner]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check stage presence
+        id: check
+        run: |
+          if [ -f "ml/${{ matrix.stage }}/pyproject.toml" ]; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.exists == 'true'
+        with:
+          python-version: '3.12'
+      - name: Install Poetry and validate stage
+        if: steps.check.outputs.exists == 'true'
+        run: |
+          pip install --no-cache-dir poetry==2.5.1
+          cd "ml/${{ matrix.stage }}"
+          poetry check --lock
+          poetry install --with dev --without gpu
+          poetry run ruff check .
+          poetry run mypy src tests
+          poetry run pytest -v
+
+  build-go-images:
+    needs: [changes, go-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: cpu-worker
+            dockerfile: Dockerfile.cpu-worker
+            platform: linux/amd64
+            image: ghcr.io/paulojauregui/youtube-factory-cpu
+          - name: dashboard
+            dockerfile: Dockerfile.dashboard
+            platform: linux/amd64
+            image: ghcr.io/paulojauregui/youtube-factory-dashboard
+          - name: gpu-worker
+            dockerfile: Dockerfile.gpu-worker
+            platform: linux/arm64
+            image: ghcr.io/paulojauregui/youtube-factory-gpu-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ${{ matrix.name }}
+        if: hashFiles(matrix.dockerfile) != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: |
+            ${{ matrix.image }}:latest
+            ${{ matrix.image }}:${{ github.sha }}
+
+  build-ml-images:
+    needs: [changes, python-test]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && (
+        needs.changes.outputs.tts == 'true' ||
+        needs.changes.outputs.image == 'true' ||
+        needs.changes.outputs.video == 'true' ||
+        needs.changes.outputs.aligner == 'true'
+      )
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [tts, image, video, aligner]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ml-${{ matrix.stage }}
+        if: hashFiles(format('ml/{0}/Dockerfile.arm64', matrix.stage)) != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ml/${{ matrix.stage }}/Dockerfile.arm64
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/paulojauregui/youtube-factory-ml-${{ matrix.stage }}:latest
+            ghcr.io/paulojauregui/youtube-factory-ml-${{ matrix.stage }}:${{ github.sha }}
