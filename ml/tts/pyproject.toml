@@ -1,0 +1,70 @@
+[tool.poetry]
+name = "yt-tts"
+version = "0.1.0"
+description = "Headless YouTube Shorts Factory narration TTS ML stage (Orpheus-3B / Qwen3-TTS)"
+authors = ["tron-agent-mainframe[bot] <5533130+tron-agent-mainframe[bot]@users.noreply.github.com>"]
+packages = [{ include = "yt_tts", from = "src" }]
+
+[tool.poetry.scripts]
+yt-tts = "yt_tts.synthesizer:main"
+
+[tool.poetry.dependencies]
+python = ">=3.12,<3.15"
+pydantic = "^2.10"
+boto3 = "^1.36"
+numpy = "^2.1"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+ruff = "^0.9"
+mypy = "^1.14"
+boto3-stubs = { version = "^1.36", extras = ["s3"] }
+
+[tool.poetry.group.gpu]
+optional = true
+
+[tool.poetry.group.gpu.dependencies]
+torch = ">=2.6.0,<3.0.0"
+transformers = ">=4.48.0,<5.0.0"
+accelerate = ">=1.2.0,<2.0.0"
+safetensors = ">=0.5.0,<1.0.0"
+einops = ">=0.8.0,<1.0.0"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+warn_return_any = true
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = [
+  "torch",
+  "torch.*",
+  "transformers",
+  "transformers.*",
+  "snac",
+  "snac.*",
+  "qwen_tts",
+  "qwen_tts.*",
+  "orpheus_tts",
+  "orpheus_tts.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
