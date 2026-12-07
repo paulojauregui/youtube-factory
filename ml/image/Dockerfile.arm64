@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1.7
+#
+# Thin ARM64 image for the YouTube Shorts Factory image ML stage.
+#
+# Build from the repository root (the build context MUST be the repo root
+# because the COPY paths below are repo-root relative):
+#
+#   docker buildx build --platform linux/arm64 -t yt-image:arm64 \
+#     -f ml/image/Dockerfile.arm64 .
+#
+# The CUDA/torch runtime comes from the shared ml-base image. This stage never
+# reinstalls or overwrites the base image torch wheel.
+
+FROM ghcr.io/paulojauregui/youtube-factory-ml-base:cuda13.0-arm64
+
+USER root
+WORKDIR /app/ml/image
+
+COPY ml/image/pyproject.toml ml/image/poetry.lock /app/ml/image/
+COPY ml/image/src /app/ml/image/src
+
+# Install runtime dependencies pinned against the torch version already present
+# in the base image, so the base torch wheel is reused and never overwritten.
+RUN set -eux; \
+    TORCH_VERSION="$(python3 -c 'import torch; print(torch.__version__.split("+")[0])')"; \
+    printf 'torch==%s\n' "${TORCH_VERSION}" > /constraints.txt; \
+    pip install --no-cache-dir --constraint /constraints.txt \
+        "pydantic>=2.10,<3.0" \
+        "boto3>=1.36,<2.0" \
+        "pillow>=11.1,<12.0" \
+        "numpy>=2.1,<3.0" \
+        "diffusers>=0.32.0,<1.0.0" \
+        "transformers>=4.48.0,<5.0.0" \
+        "accelerate>=1.2.0,<2.0.0" \
+        "safetensors>=0.5.0,<1.0.0" \
+        "sentencepiece>=0.2.0,<1.0.0"; \
+    pip install --no-cache-dir --no-deps /app/ml/image; \
+    python3 -c "import torch; assert torch.__version__.split('+')[0] == '${TORCH_VERSION}'; print('base torch preserved:', torch.__version__)"; \
+    pip cache purge || true; \
+    chown -R 10001:10001 /app/ml/image
+
+USER 10001:10001
+
+ENV HF_HOME=/models \
+    HF_HUB_OFFLINE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+ENTRYPOINT ["python3", "-m", "yt_image.generator"]
