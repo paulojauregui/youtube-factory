@@ -1,0 +1,75 @@
+# syntax=docker/dockerfile:1
+#
+# ml/aligner stage image (arm64 / CUDA 13.0).
+#
+# Build context MUST be the repository root, e.g.
+#   docker build -f ml/aligner/Dockerfile.arm64 .
+# which mirrors the CI invocation (`context: .` + `file: ml/aligner/Dockerfile.arm64`)
+# in .github/workflows/ci.yml.
+#
+# The base image already ships the CUDA 13.0 runtime plus cu130 `torch` and
+# `torchaudio` builds. This stage must preserve those wheels, so every pip
+# install below uses `--no-deps` for packages whose metadata would otherwise
+# repull PyPI `torch`/`torchaudio` (whisperx pins `torch~=2.8.0`), and
+# `pyannote-audio` is never installed (no diarization, no HF gated models).
+# Audio decoding is done with the `ffmpeg` CLI + `soundfile`, so the `av`
+# (PyAV) dependency pulled by whisperx is intentionally not installed.
+
+FROM ghcr.io/paulojauregui/youtube-factory-ml-base:cuda13.0-arm64
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# System audio toolchain: ffmpeg CLI for PCM decoding, libsndfile for
+# soundfile. Minimal package sets only, apt cache cleaned in the same layer.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY ml/aligner/pyproject.toml ml/aligner/poetry.lock ./
+COPY ml/aligner/src ./src
+
+# Main (CPU-safe) dependencies only: numpy, soundfile, boto3, pydantic.
+# The optional `gpu` group is resolved in the lock file but NOT installed here;
+# the CUDA stack comes from the base image and the explicit installs below.
+# `--no-root` keeps the build from requiring the (later copied) package to be
+# importable at install time; sources are installed afterwards with `pip .`.
+RUN pip install --no-cache-dir "poetry==2.5.1" \
+    && poetry config virtualenvs.create false \
+    && poetry install --only main --no-root --no-interaction --no-ansi \
+    && pip install --no-cache-dir --no-deps .
+
+# Forced-alignment / transcription runtime. `faster-whisper` and its CTranslate2
+# stack are installed normally (they do not depend on torch); `whisperx` is
+# installed with `--no-deps` so its torch/torchaudio/av/pyannote pins cannot
+# clobber the base image cu130 wheels, and its real alignment dependencies are
+# listed explicitly instead.
+RUN pip install --no-cache-dir \
+        "ctranslate2>=4.5.0" \
+        "faster-whisper>=1.2.0,<2.0.0" \
+        "huggingface-hub<1.0.0" \
+        "tokenizers>=0.17.0" \
+        "onnxruntime>=1.19.0" \
+        "transformers>=4.45.0" \
+        "nltk>=3.9.0" \
+        "pandas>=2.2.0" \
+        "omegaconf>=2.3.0" \
+        "tqdm>=4.66.0" \
+    && pip install --no-cache-dir --no-deps "whisperx>=3.8.0,<3.9.0"
+
+# Models are baked into the base image / mounted read-only at /models and must
+# never be fetched at runtime.
+ENV HF_HOME=/models \
+    HF_HUB_OFFLINE=1 \
+    PYTHONUNBUFFERED=1
+
+# Drop root: the stage only reads /models and writes to operator-provided
+# volumes plus S3.
+USER 10001:10001
+
+ENTRYPOINT ["python3", "-m", "yt_aligner.aligner"]
