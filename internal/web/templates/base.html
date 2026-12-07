@@ -1,0 +1,300 @@
+{{/*
+  Base Document Shell and Status Badge Triads (Milestone M23).
+
+  Defines exactly two templates:
+    - "base": the canonical semantic HTML5 document shell that every served
+      dashboard page embeds through overridable blocks.
+    - "status_badge": the reusable WCAG 2.2 AA status triad of tokenized
+      colour, a 16x16 inline SVG glyph, and an uppercase text label, so that
+      state is never conveyed by colour alone.
+
+  Overridable blocks supplied by child templates: "title", "head",
+  "quota_strip", "alerts", "content", "modal_title", "modal_body", "scripts".
+
+  Pre-conditions:
+    - The caller executes "base" or "status_badge" through html/template, so
+      every action is contextually escaped and every value is treated as
+      untrusted input.
+    - "base" is executed with nil, an empty map, or a struct or map carrying
+      any subset of the optional fields ActiveNav, QuotaUsed, QuotaLimit, and
+      GPUWindowLabel. ActiveNav is one of "review", "channels", "health", or
+      "analytics" when set.
+    - "status_badge" is executed with a plain string, or with a struct or map
+      carrying an optional State or Key holding one of the six canonical keys
+      (approved, pending, generating, quota, degraded, failed) plus an
+      optional Label override.
+    - /static/css/tokens.css is linked before /static/css/components.css, and
+      /static/vendor/htmx-2.0.4.min.js is the embedded, same-origin bundle
+      pinned by web.HTMXAssetPath; the response also carries
+      web.StrictCSPHeader, which allows only same-origin script and style.
+    - The document contains no author-supplied inline script, inline style
+      attribute, external origin, or raw colour literal, and dialog open and
+      close behaviour is wired by the progressive-enhancement layer through
+      the data-dialog-target hooks.
+
+  Post-conditions:
+    - Output starts with the HTML5 doctype and an html element tagged with
+      lang="en", declares charset and viewport metadata, and links the token
+      sheet before the component sheet.
+    - The first focusable element of body.app-shell is the skip link
+      targeting #main-content, ahead of the header and the main landmark.
+    - header.topbar carries the brand link, a nav landmark labelled Primary
+      with the four primary routes and at most one aria-current="page"
+      matching ActiveNav, the tabular-numeral quota and GPU window pills, and
+      the Command Palette and Shortcut modal triggers, each typed as a button
+      with aria-haspopup="dialog" and aria-controls naming its dialog.
+    - The assertive #alert-region, the main landmark #main-content with
+      tabindex="-1", and the polite #toast-region are always present in that
+      document order, with child content injected only through blocks.
+    - All three native dialog elements (command-palette, shortcut-dialog,
+      action-modal) exist, are labelled by a heading whose id is present in
+      the same document, and each owns a form with method="dialog" so Escape
+      and the close control dismiss them without script.
+    - "status_badge" renders exactly one span.status-badge carrying the
+      status-badge--KEY modifier, one 16x16 aria-hidden inline SVG glyph for
+      KEY, and an uppercase label, defaulting to PENDING for a missing or
+      unrecognised key and honouring a supplied Label override.
+    - Rendering is nil-safe: no execution error and no panic for nil, an
+      empty map, or a struct with any subset of the documented fields, and
+      unset telemetry renders the documented placeholder text instead.
+*/}}
+{{define "base" -}}
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="color-scheme" content="dark">
+    <title>{{block "title" .}}Shorts Factory Console{{end}}</title>
+    <link rel="stylesheet" href="/static/css/tokens.css">
+    <link rel="stylesheet" href="/static/css/components.css">
+    <script src="/static/vendor/htmx-2.0.4.min.js" defer></script>
+    {{block "head" .}}{{end}}
+  </head>
+  <body class="app-shell">
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+
+    <header class="topbar">
+      <a class="topbar__brand" href="/review">Shorts Factory</a>
+
+      <nav class="primary-nav" aria-label="Primary">
+        <a class="nav-link" href="/review"{{if and .ActiveNav (eq .ActiveNav "review")}} aria-current="page"{{end}}>Review</a>
+        <a class="nav-link" href="/channels"{{if and .ActiveNav (eq .ActiveNav "channels")}} aria-current="page"{{end}}>Channels</a>
+        <a class="nav-link" href="/health"{{if and .ActiveNav (eq .ActiveNav "health")}} aria-current="page"{{end}}>Health</a>
+        <a class="nav-link" href="/analytics"{{if and .ActiveNav (eq .ActiveNav "analytics")}} aria-current="page"{{end}}>Analytics</a>
+      </nav>
+
+      <div class="topbar__meta">
+        <span class="telemetry-pill tnum">
+          QUOTA {{if .QuotaUsed}}{{.QuotaUsed}}{{else}}--{{end}} / {{if .QuotaLimit}}{{.QuotaLimit}}{{else}}6{{end}} SLOTS
+        </span>
+        <span class="telemetry-pill tnum">
+          {{if .GPUWindowLabel}}{{.GPUWindowLabel}}{{else}}GPU WINDOW: IDLE (NEXT 00:30 PT){{end}}
+        </span>
+        <button type="button" class="btn btn--secondary" data-dialog-target="command-palette" aria-haspopup="dialog" aria-controls="command-palette">
+          Search <kbd class="kbd">/</kbd>
+        </button>
+        <button type="button" class="btn btn--ghost" data-dialog-target="shortcut-dialog" aria-haspopup="dialog" aria-controls="shortcut-dialog" aria-label="Keyboard shortcuts">
+          <kbd class="kbd">?</kbd>
+        </button>
+      </div>
+    </header>
+
+    {{block "quota_strip" .}}{{end}}
+
+    <div id="alert-region" class="alert-region" role="alert" aria-live="assertive" aria-atomic="true">{{block "alerts" .}}{{end}}</div>
+
+    <main id="main-content" class="main-workspace" tabindex="-1">{{block "content" .}}{{end}}</main>
+
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+    <dialog id="command-palette" class="modal-dialog palette-dialog" aria-labelledby="command-palette-title">
+      <div class="modal-dialog__header">
+        <h2 id="command-palette-title">Command Palette</h2>
+        <form method="dialog">
+          <button type="submit" class="btn btn--ghost" aria-label="Close command palette">Esc</button>
+        </form>
+      </div>
+      <div class="modal-dialog__body">
+        <label class="sr-only" for="palette-search">Jump to route or run</label>
+        <input id="palette-search" class="input" type="search" placeholder="Jump to route, channel, or workflow ID..." autocomplete="off" autocapitalize="none" spellcheck="false">
+        <nav aria-label="Command palette quick links">
+          <p class="panel__title">Quick navigation</p>
+          <ul>
+            <li><a class="nav-link" href="/review">Review</a></li>
+            <li><a class="nav-link" href="/channels">Channels</a></li>
+            <li><a class="nav-link" href="/health">Health</a></li>
+            <li><a class="nav-link" href="/analytics">Analytics</a></li>
+          </ul>
+        </nav>
+      </div>
+    </dialog>
+
+    <dialog id="shortcut-dialog" class="modal-dialog" aria-labelledby="shortcut-dialog-title">
+      <div class="modal-dialog__header">
+        <h2 id="shortcut-dialog-title">Keyboard Shortcuts</h2>
+        <form method="dialog">
+          <button type="submit" class="btn btn--ghost" aria-label="Close keyboard shortcuts">Esc</button>
+        </form>
+      </div>
+      <div class="modal-dialog__body">
+        <table class="data-table">
+          <caption class="sr-only">Conflict-free keyboard bindings for the review console</caption>
+          <thead>
+            <tr>
+              <th scope="col">Keys</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><kbd class="kbd">j</kbd> / <kbd class="kbd">k</kbd></td>
+              <td>Move queue focus down or up</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">Enter</kbd></td>
+              <td>Open the focused queue card</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">Space</kbd></td>
+              <td>Play or pause the video stage</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">,</kbd> / <kbd class="kbd">.</kbd></td>
+              <td>Step one frame backward or forward</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">[</kbd> / <kbd class="kbd">]</kbd></td>
+              <td>Jump to the previous or next segment</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">1</kbd> - <kbd class="kbd">9</kbd></td>
+              <td>Jump directly to scene 1..9</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">&lt;</kbd> / <kbd class="kbd">&gt;</kbd></td>
+              <td>Decrease or increase playback speed</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">a</kbd></td>
+              <td>Approve the focused item</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">x</kbd></td>
+              <td>Reject the focused item</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">r</kbd></td>
+              <td>Open Scene Regen Drawer</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">s</kbd></td>
+              <td>Cycle Safe-Zone SVG Mask</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">m</kbd></td>
+              <td>Cycle audio mode (Final Mix / Solo Narration / Muted)</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">Shift</kbd> + <kbd class="kbd">J</kbd> / <kbd class="kbd">Shift</kbd> + <kbd class="kbd">K</kbd></td>
+              <td>Reorder the focused queue card</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">Cmd</kbd> + <kbd class="kbd">K</kbd> / <kbd class="kbd">/</kbd></td>
+              <td>Open the command palette</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">?</kbd></td>
+              <td>Open this shortcut cheat sheet</td>
+            </tr>
+            <tr>
+              <td><kbd class="kbd">Escape</kbd></td>
+              <td>Dismiss the topmost dialog</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </dialog>
+
+    <dialog id="action-modal" class="modal-dialog" aria-labelledby="action-modal-title">
+      <div class="modal-dialog__header">
+        <h2 id="action-modal-title">{{block "modal_title" .}}Confirm Action{{end}}</h2>
+        <form method="dialog">
+          <button type="submit" class="btn btn--ghost" aria-label="Close dialog">Esc</button>
+        </form>
+      </div>
+      <div id="action-modal-body" class="modal-dialog__body">{{block "modal_body" .}}{{end}}</div>
+      <footer class="modal-dialog__footer">
+        <form method="dialog">
+          <button type="submit" class="btn btn--secondary">Cancel</button>
+        </form>
+        <button type="button" class="btn btn--primary" data-action-modal-confirm>Confirm</button>
+      </footer>
+    </dialog>
+
+    {{block "scripts" .}}{{end}}
+  </body>
+</html>
+{{- end}}
+
+{{/*
+  Status badge triad: tokenized colour plus a 16x16 glyph plus an uppercase
+  label, so state survives colour-blind and forced-colour rendering.
+
+  Pre-conditions:
+    - Data is a plain string key, or a struct or map exposing an optional
+      State or Key holding an accepted canonical key and an optional Label
+      override; anything else normalises to the neutral default.
+    - The component sheet declares the status-badge--KEY modifiers and the
+      glyph-spin animation referenced below.
+
+  Post-conditions:
+    - Exactly one span.status-badge is emitted with the status-badge--KEY
+      modifier for KEY in approved, pending, generating, quota, degraded, or
+      failed, falling back to pending when the key is absent or unknown.
+    - The glyph is an inline SVG sized 16 by 16 with viewBox "0 0 16 16",
+      marked aria-hidden="true", carrying no XML namespace declaration, and
+      animated through glyph-spin only for the generating key.
+    - The visible label is the caller-supplied Label when non-empty, and the
+      uppercase canonical label for KEY otherwise.
+*/}}
+{{define "status_badge" -}}
+  {{- $kind := printf "%T" . -}}
+  {{- $key := "" -}}
+  {{- $label := "" -}}
+  {{- if eq $kind "string" -}}
+    {{- $key = printf "%v" . -}}
+  {{- else if . -}}
+    {{- if .State -}}{{- $key = printf "%v" .State -}}{{- end -}}
+    {{- if not $key -}}{{- if .Key -}}{{- $key = printf "%v" .Key -}}{{- end -}}{{- end -}}
+    {{- if .Label -}}{{- $label = printf "%v" .Label -}}{{- end -}}
+  {{- end -}}
+  {{- if or (eq $key "approved") (eq $key "Approved") (eq $key "APPROVED") -}}
+    {{- $key = "approved" -}}
+  {{- else if or (eq $key "pending") (eq $key "Pending") (eq $key "PENDING") -}}
+    {{- $key = "pending" -}}
+  {{- else if or (eq $key "generating") (eq $key "Generating") (eq $key "GENERATING") -}}
+    {{- $key = "generating" -}}
+  {{- else if or (eq $key "quota") (eq $key "Quota") (eq $key "QUOTA") -}}
+    {{- $key = "quota" -}}
+  {{- else if or (eq $key "degraded") (eq $key "Degraded") (eq $key "DEGRADED") -}}
+    {{- $key = "degraded" -}}
+  {{- else if or (eq $key "failed") (eq $key "Failed") (eq $key "FAILED") -}}
+    {{- $key = "failed" -}}
+  {{- else -}}
+    {{- $key = "pending" -}}
+  {{- end -}}
+  {{- if eq $key "approved" -}}
+<span class="status-badge status-badge--approved"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2L7.2 9.9L10.8 6.3"/></svg>{{if $label}}{{$label}}{{else}}APPROVED{{end}}</span>
+  {{- else if eq $key "generating" -}}
+<span class="status-badge status-badge--generating"><svg class="glyph-spin" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity="0.25"/><path d="M8 2A6 6 0 0 1 14 8"/></svg>{{if $label}}{{$label}}{{else}}GENERATING{{end}}</span>
+  {{- else if eq $key "quota" -}}
+<span class="status-badge status-badge--quota"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5"/><path d="M6.25 5.5V10.5M9.75 5.5V10.5"/></svg>{{if $label}}{{$label}}{{else}}QUOTA DEFERRED{{end}}</span>
+  {{- else if eq $key "degraded" -}}
+<span class="status-badge status-badge--degraded"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L14.2 13.2H1.8L8 2.2Z"/><path d="M8 6.4V9.5"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/></svg>{{if $label}}{{$label}}{{else}}DEGRADED{{end}}</span>
+  {{- else if eq $key "failed" -}}
+<span class="status-badge status-badge--failed"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.7 5.7L10.3 10.3M10.3 5.7L5.7 10.3"/></svg>{{if $label}}{{$label}}{{else}}FAILED{{end}}</span>
+  {{- else -}}
+<span class="status-badge status-badge--pending"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8L10.2 9.4"/></svg>{{if $label}}{{$label}}{{else}}PENDING{{end}}</span>
+  {{- end -}}
+{{- end}}
