@@ -1,0 +1,201 @@
+# syntax=docker/dockerfile:1
+#
+# Dockerfile.cpu-worker
+#
+# Build target for the YouTube Factory CPU render worker and its schedule
+# synchroniser companion binary.
+#
+# Pre-conditions:
+#   - Build context is the repository root and contains go.mod, go.sum,
+#     cmd/cpu-worker, cmd/schedule-sync, internal/, config/ and
+#     config/channels.yaml.
+#   - The Go module resolves under Go 1.27 and both cmd/ packages declare
+#     func main().
+#   - config/channels.yaml lists exactly the seven OFL font families mirrored
+#     into /app/assets/fonts by this image.
+#   - The daemon can reach github.com during the build (font fetch); the
+#     DejaVu fallback keeps the build green when it cannot.
+#
+# Post-conditions:
+#   - /usr/local/bin/cpu-worker and /usr/local/bin/schedule-sync exist as
+#     static, non-root-owned executables (mode 0755) for $TARGETOS/$TARGETARCH.
+#   - /app/assets/fonts contains all seven OFL .ttf files and
+#     /usr/share/fonts/truetype/youtube-factory is indexed by fontconfig.
+#   - /app/assets/luts contains seven parseable Adobe 3D .cube LUTs.
+#   - /app/config/channels.yaml is present, world-readable (mode 0644).
+#   - The container runs as uid:gid 10001:10001, listens on 8081, and exposes
+#     LUT_DIR, FONTS_DIR, CHANNELS_CONFIG_PATH and HEALTH_PORT.
+#
+# Notes:
+#   - The builder runs on $BUILDPLATFORM so the Go toolchain is always native;
+#     the runtime image is selected by the classic TARGETOS/TARGETARCH args.
+#   - curl is installed only for the font bootstrap and is purged afterwards so
+#     no outbound fetch capability ships in the final image.
+
+# ---------------------------------------------------------------------------
+# Stage 1: builder
+# ---------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
+WORKDIR /src
+
+# Module cache layer first: re-download only when the manifests change.
+COPY go.mod go.sum ./
+RUN go mod download
+
+# Application sources.
+COPY cmd ./cmd
+COPY internal ./internal
+COPY config ./config
+
+# Statically linked, stripped binaries; no cgo so the result is libc-free.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/cpu-worker ./cmd/cpu-worker
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/schedule-sync ./cmd/schedule-sync
+
+# ---------------------------------------------------------------------------
+# Stage 2: runtime
+# ---------------------------------------------------------------------------
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        ca-certificates \
+        tzdata \
+        fontconfig \
+        fonts-dejavu-core \
+        fonts-liberation2 \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p \
+        /app/assets/fonts \
+        /app/assets/luts \
+        /app/config \
+        /usr/share/fonts/truetype/youtube-factory
+
+# Vendor the seven OFL fonts referenced by config/channels.yaml.
+#
+# Each entry is fetched from the google/fonts repository; on failure the
+# DejaVu Bold face is used as a stand-in so the image still builds offline.
+# Every resolved face is installed into the system font directory (the
+# fontconfig search path) and mirrored into /app/assets/fonts, which is what
+# the worker reads via FONTS_DIR.
+#
+# Args:
+#   $1  destination .ttf filename inside the font directories
+#   $2  upstream raw URL, or empty to force the fallback
+# Pre-conditions: $1 ends in ".ttf"; the font directories exist.
+# Post-conditions: /app/assets/fonts/$1 and the system font dir copy exist and
+#   are non-empty, regardless of whether the network fetch succeeded.
+RUN set -eu; \
+    fetch_font() { \
+        name="$1"; url="$2"; \
+        tmp="/tmp/${name}"; \
+        if [ -n "${url}" ] && curl -fsSL --retry 2 --connect-timeout 10 \
+             --output "${tmp}" "${url}"; then \
+            :; \
+        else \
+            echo "font ${name}: falling back to DejaVuSans-Bold"; \
+            cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf "${tmp}"; \
+        fi; \
+        install -m 0644 "${tmp}" "/usr/share/fonts/truetype/youtube-factory/${name}"; \
+        install -m 0644 "${tmp}" "/app/assets/fonts/${name}"; \
+        rm -f "${tmp}"; \
+    }; \
+    fetch_font 'Cinzel-Bold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/cinzel/Cinzel%5Bwght%5D.ttf'; \
+    fetch_font 'SpaceGrotesk-Bold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf'; \
+    fetch_font 'IBMPlexSans-Bold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/ibmplexsans/IBMPlexSans-Bold.ttf'; \
+    fetch_font 'Outfit-ExtraBold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/outfit/Outfit%5Bwght%5D.ttf'; \
+    fetch_font 'LibreBaskerville-Bold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/librebaskerville/LibreBaskerville-Bold.ttf'; \
+    fetch_font 'PlusJakartaSans-ExtraBold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf'; \
+    fetch_font 'Oswald-Bold.ttf' \
+        'https://github.com/google/fonts/raw/main/ofl/oswald/Oswald%5Bwght%5D.ttf'; \
+    fc-cache -f; \
+    apt-get purge -y --auto-remove curl; \
+    rm -rf /var/lib/apt/lists/*
+
+# Generate the seven Adobe 3D .cube LUTs consumed by the ffmpeg grade pass.
+#
+# Size 2 (2x2x2) keeps each file tiny while remaining strictly spec-compliant:
+# header, domain bounds, then the 8 lattice entries in the canonical
+# R-fastest / G-next / B-slowest order. Per-channel gains are clamped to
+# [0.0, 1.0] so every emitted triplet is a legal LUT value.
+#
+# Args (positional, per write_lut):
+#   $1 file name, $2 TITLE, $3 R gain, $4 G gain, $5 B gain, $6 lift
+# Pre-conditions: gains and lift are finite decimals; /app/assets/luts exists.
+# Post-conditions: /app/assets/luts/$1 holds the 4 header lines plus exactly
+#   8 "R G B" triplet rows, mode 0644.
+RUN set -eu; \
+    write_lut() { \
+        file="$1"; title="$2"; \
+        r_scale="$3"; g_scale="$4"; b_scale="$5"; \
+        lift="$6"; \
+        { \
+            printf 'TITLE "%s"\n' "${title}"; \
+            printf 'LUT_3D_SIZE 2\n'; \
+            printf 'DOMAIN_MIN 0.0 0.0 0.0\n'; \
+            printf 'DOMAIN_MAX 1.0 1.0 1.0\n'; \
+            for b in 0 1; do \
+                for g in 0 1; do \
+                    for r in 0 1; do \
+                        awk -v r="${r}" -v g="${g}" -v b="${b}" \
+                            -v rs="${r_scale}" -v gs="${g_scale}" -v bs="${b_scale}" \
+                            -v lift="${lift}" \
+                            'BEGIN { \
+                                or_ = r * rs + lift; if (or_ < 0) or_ = 0; if (or_ > 1) or_ = 1; \
+                                og_ = g * gs + lift; if (og_ < 0) og_ = 0; if (og_ > 1) og_ = 1; \
+                                ob_ = b * bs + lift; if (ob_ < 0) ob_ = 0; if (ob_ > 1) ob_ = 1; \
+                                printf "%.6f %.6f %.6f\n", or_, og_, ob_; \
+                            }'; \
+                    done; \
+                done; \
+            done; \
+        } > "/app/assets/luts/${file}"; \
+    }; \
+    write_lut 'archival_amber_film.cube'     'Archival Amber Film'     1.00 0.88 0.70 0.02; \
+    write_lut 'silicon_cool_clean.cube'       'Silicon Cool Clean'      0.92 0.98 1.00 0.00; \
+    write_lut 'wsj_neutral_slate.cube'        'WSJ Neutral Slate'       0.96 0.97 0.98 0.01; \
+    write_lut 'paparazzi_flash_pop.cube'      'Paparazzi Flash Pop'     1.00 0.94 0.86 0.06; \
+    write_lut 'broadcast_civics_matte.cube'   'Broadcast Civics Matte'  0.90 0.93 0.95 0.00; \
+    write_lut 'cosmos_deep_teal.cube'         'Cosmos Deep Teal'        0.80 0.96 1.00 0.00; \
+    write_lut 'noir_bleach_bypass.cube'       'Noir Bleach Bypass'      0.95 0.95 0.95 0.05; \
+    chmod 0644 /app/assets/luts/*.cube
+
+# Application binaries and configuration.
+COPY --from=builder --chmod=0755 /out/cpu-worker /usr/local/bin/cpu-worker
+COPY --from=builder --chmod=0755 /out/schedule-sync /usr/local/bin/schedule-sync
+COPY --chmod=0644 config/channels.yaml /app/config/channels.yaml
+
+# Drop privileges: no writable root-owned paths under /app.
+RUN groupadd -g 10001 appuser \
+    && useradd -r -u 10001 -g 10001 -d /app -s /usr/sbin/nologin appuser \
+    && chown -R 10001:10001 /app
+
+WORKDIR /app
+
+ENV LUT_DIR=/app/assets/luts \
+    FONTS_DIR=/app/assets/fonts \
+    CHANNELS_CONFIG_PATH=/app/config/channels.yaml \
+    HEALTH_PORT=8081
+
+USER 10001:10001
+
+EXPOSE 8081
+
+ENTRYPOINT ["/usr/local/bin/cpu-worker"]

@@ -1,0 +1,90 @@
+[tool.poetry]
+name = "yt-video"
+version = "0.1.0"
+description = "Headless YouTube Shorts Factory Wan2.2 per-scene I2V ML stage with JSON progress and OOM classification."
+authors = ["tron-agent-mainframe[bot] <5533130+tron-agent-mainframe[bot]@users.noreply.github.com>"]
+packages = [{ include = "yt_video", from = "src" }]
+
+[tool.poetry.scripts]
+yt-video = "yt_video.animator:main"
+
+[tool.poetry.dependencies]
+python = ">=3.12,<3.15"
+pydantic = "^2.10"
+boto3 = "^1.36"
+numpy = "^2.1"
+pillow = "^11.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+ruff = "^0.11"
+mypy = "^1.15"
+
+# Optional GPU group: only resolved/installed when explicitly requested
+# (`poetry install --with gpu`). The heavy ML/CUDA wheels are kept out of the
+# default CPU-only dev resolution so unit tests stay fast and CUDA-free.
+[tool.poetry.group.gpu]
+optional = true
+
+[tool.poetry.group.gpu.dependencies]
+torch = ">=2.6.0,<3.0.0"
+diffusers = ">=0.32.0,<1.0.0"
+transformers = ">=4.48.0,<5.0.0"
+accelerate = ">=1.2.0,<2.0.0"
+safetensors = ">=0.5.0,<1.0.0"
+einops = ">=0.8.0,<1.0.0"
+ftfy = ">=6.2.0,<7.0.0"
+imageio = ">=2.36.0,<3.0.0"
+imageio-ffmpeg = ">=0.5.1,<1.0.0"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+namespace_packages = true
+warn_return_any = true
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = [
+  "boto3",
+  "boto3.*",
+  "botocore",
+  "botocore.*",
+  "PIL",
+  "PIL.*",
+  "torch",
+  "torch.*",
+  "diffusers",
+  "diffusers.*",
+  "transformers",
+  "transformers.*",
+  "accelerate",
+  "accelerate.*",
+  "imageio",
+  "imageio.*",
+  "imageio_ffmpeg",
+  "imageio_ffmpeg.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"

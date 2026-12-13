@@ -86,6 +86,11 @@ jobs:
         if: steps.check.outputs.exists == 'true'
         with:
           python-version: '3.12'
+      - name: Install system ffmpeg for media stages
+        if: steps.check.outputs.exists == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install Poetry and validate stage
         if: steps.check.outputs.exists == 'true'
         run: |

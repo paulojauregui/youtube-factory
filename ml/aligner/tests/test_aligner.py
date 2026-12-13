@@ -1,0 +1,125 @@
+"""Tests for the yt_aligner alignment pipeline helpers."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from yt_aligner.aligner import (
+    EXIT_DATAERR,
+    EXIT_UNAVAILABLE,
+    AlignerDataError,
+    AlignerUnavailableError,
+    AlignmentSegment,
+    compute_wer,
+    decode_audio_to_16khz_mono,
+    reconcile_lexical_timings,
+)
+
+FORBIDDEN_PREFIXES = ("av", "pyannote")
+
+
+def test_static_zero_pyav_zero_pyannote_zero_relative_imports() -> None:
+    """Assert no heavy ASR deps and no relative imports or emojis leak into the package."""
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "yt_aligner"
+    tests_dir = Path(__file__).resolve().parent
+    assert src_dir.is_dir()
+    for path in sorted(src_dir.glob("*.py")):
+        tree = ast.parse(path.read_text("utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert not any(a.name.startswith(FORBIDDEN_PREFIXES) for a in node.names), path
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, path
+                assert node.module is not None, path
+                assert not node.module.startswith(FORBIDDEN_PREFIXES), path
+    for path in sorted([*src_dir.glob("*.py"), *tests_dir.glob("*.py")]):
+        text = path.read_text("utf-8")
+        assert not [ch for ch in text if ord(ch) >= 0x1F000], path
+
+
+def test_decode_audio_to_16khz_mono_real_ffmpeg_and_errors(tmp_path: Path) -> None:
+    """Decode a synthesized 24kHz stereo wav via real ffmpeg and check both error paths."""
+    sample_rate = 24000
+    duration = 0.5
+    frames = int(sample_rate * duration)
+    t = np.arange(frames, dtype=np.float32) / sample_rate
+    wave = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    stereo = np.column_stack([wave, wave]).astype(np.float32)
+    wav_path = tmp_path / "in.wav"
+    sf.write(wav_path, stereo, sample_rate, subtype="FLOAT")
+
+    audio = decode_audio_to_16khz_mono(wav_path)
+    assert audio.dtype == np.float32
+    assert audio.ndim == 1
+    assert 7800 <= audio.size <= 8200
+    assert bool(np.all(np.isfinite(audio)))
+
+    bad_path = tmp_path / "bad.wav"
+    bad_path.write_bytes(b"not-a-wav")
+    with pytest.raises(AlignerDataError) as exc:
+        decode_audio_to_16khz_mono(bad_path)
+    assert exc.value.exit_code == EXIT_DATAERR
+
+    with pytest.raises(AlignerUnavailableError) as exc2:
+        decode_audio_to_16khz_mono(wav_path, ffmpeg_bin="nonexistent-ffmpeg-xyz")
+    assert exc2.value.exit_code == EXIT_UNAVAILABLE
+
+
+def test_compute_wer_thresholds_and_empty_reference() -> None:
+    """Check WER normalization, the flag threshold boundary and empty reference errors."""
+    report = compute_wer("Hello, world!", "hello world", model="whisper-test")
+    assert report.wer == 0.0
+    assert not report.flagged
+
+    ref_words = [f"word{i}" for i in range(20)]
+    hyp_words = list(ref_words)
+    hyp_words[3] = "substituted"
+    report2 = compute_wer(" ".join(ref_words), " ".join(hyp_words), model="whisper-test")
+    assert report2.wer == 0.05
+    assert not report2.flagged
+    assert report2.flag_reason is None
+
+    ref10 = [f"tok{i}" for i in range(10)]
+    hyp10 = list(ref10)
+    hyp10[1] = "wrong"
+    hyp10[6] = "wrong"
+    report3 = compute_wer(" ".join(ref10), " ".join(hyp10), model="whisper-test")
+    assert report3.wer == 0.2
+    assert report3.flagged is True
+    assert report3.flag_reason is not None
+
+    with pytest.raises(AlignerDataError):
+        compute_wer("...", "anything at all", model="whisper-test")
+
+
+def test_reconcile_lexical_timings_preserves_tokens_and_interpolates() -> None:
+    """Verify token order is preserved from the segment text and gaps are interpolated."""
+    seg = AlignmentSegment(
+        scene_number=1,
+        text="$NVDA beats S&P 500 under Section 230",
+        start=0.0,
+        end=4.0,
+    )
+    aligned_words = [
+        {"word": "nvda", "start": 0.1, "end": 0.6, "score": 0.9, "scene_number": 1},
+        {"word": "beats", "start": 0.6, "end": 1.0, "score": 0.85, "scene_number": 1},
+        {"word": "500", "start": 1.6, "end": 2.1, "score": 0.8, "scene_number": 1},
+        {"word": "under", "start": 2.1, "end": 2.6, "score": 0.9, "scene_number": 1},
+        {"word": "section", "start": 2.6, "end": 3.2, "score": 0.95, "scene_number": 1},
+    ]
+
+    words = reconcile_lexical_timings([seg], aligned_words, audio_duration_sec=4.0)
+    assert [w.word for w in words] == ["$NVDA", "beats", "S&P", "500", "under", "Section", "230"]
+    assert words[2].interpolated is True
+    assert words[6].interpolated is True
+    assert words[0].interpolated is False
+
+    prev_end = 0.0
+    for w in words:
+        assert 0.0 <= prev_end <= w.start < w.end <= 4.0
+        prev_end = w.end

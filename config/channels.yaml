@@ -1,0 +1,187 @@
+# Declarative 7-Channel Configuration for Headless YouTube Shorts Factory
+# Normative Contracts:
+#   - Brand Tokens & 1080x1920 Safe-Zone Matrix: docs/DESIGN_SYSTEM.md (Section 8)
+#   - CNPG Schema & Temporal Quota Governance: IMPLEMENTATION_PLAN_V2.md (Sections 3.2-3.4)
+#
+# Schema Compatibility Notes:
+#   - Every top-level channel field maps 1:1 to columns in CNPG `channels` (Section 3.2).
+#   - `voice_fallback` (Kokoro-82M CPU fallback preset) is stored inside `brand_tokens` JSONB
+#     so it persists without modifying the `channels` SQL schema and forwards inside StageSpec.
+#   - `sum(reserved_daily_slots) == 4 <= 6`, reserving 4 slots for flagship/high-RPM niches
+#     while preserving 2 daily slots for Deficit Round-Robin (DRR) fairness across all 7 channels.
+
+channels:
+  - slug: history
+    niche: history
+    yt_channel_id: "${YT_CHANNEL_ID_HISTORY}"
+    voice_preset: "orpheus:leo"
+    music_genre: "orchestral_tension"
+    gate_policy: "gate_script_and_final"
+    script_gate_timeout_hours: 24
+    final_gate_timeout_hours: 168
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 1
+    priority_weight: 8
+    publish_cadence_hours: 6
+    max_daily_uploads: 2
+    enabled: true
+    brand_tokens:
+      font_family: "Cinzel"
+      font_file: "Cinzel-Bold.ttf"
+      primary_color: "#F5E6C8"
+      active_word_color: "#D4AF37"
+      lut_name: "archival_amber_film.cube"
+      flux_style_anchor: "35mm archival celluloid film grain, chiaroscuro candlelight, museum oil painting realism, warm sepia shadows"
+      wan_motion_profile: "slow majestic dolly-in, subtle atmospheric dust drift, 24fps filmic inertia"
+      series_badge_label: "ARCHIVES"
+      voice_fallback: "0.65*am_adam+0.35*bm_george"
+
+  - slug: tech-news
+    niche: tech-news
+    yt_channel_id: "${YT_CHANNEL_ID_TECH_NEWS}"
+    voice_preset: "orpheus:tara"
+    music_genre: "synth_minimal"
+    gate_policy: "gate_script_and_final"
+    script_gate_timeout_hours: 12
+    final_gate_timeout_hours: 72
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 1
+    priority_weight: 9
+    publish_cadence_hours: 6
+    max_daily_uploads: 2
+    enabled: true
+    brand_tokens:
+      font_family: "Space Grotesk"
+      font_file: "SpaceGrotesk-Bold.ttf"
+      primary_color: "#F4F4F6"
+      active_word_color: "#38BDF8"
+      lut_name: "silicon_cool_clean.cube"
+      flux_style_anchor: "clean studio product macro photography, anodized aluminum and glass reflections, crisp cyan rim lighting"
+      wan_motion_profile: "precision linear slider pan, crisp focus rack, zero handheld shake"
+      series_badge_label: "SILICON BRIEF"
+      voice_fallback: "af_bella"
+
+  - slug: stock-market
+    niche: stock-market
+    yt_channel_id: "${YT_CHANNEL_ID_STOCK_MARKET}"
+    voice_preset: "orpheus:dan"
+    music_genre: "corporate_pulse"
+    gate_policy: "gate_script_and_final"
+    script_gate_timeout_hours: 12
+    final_gate_timeout_hours: 48
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 1
+    priority_weight: 10
+    publish_cadence_hours: 6
+    max_daily_uploads: 2
+    enabled: true
+    brand_tokens:
+      font_family: "IBM Plex Sans"
+      font_file: "IBMPlexSans-Bold.ttf"
+      primary_color: "#F4F4F6"
+      active_word_color: "#4ADE80"
+      lut_name: "wsj_neutral_slate.cube"
+      flux_style_anchor: "editorial financial photography, trading floor glass architecture, high-contrast neutral daylight, sharp depth of field"
+      wan_motion_profile: "steady architectural push-in, calm authoritative pacing"
+      series_badge_label: "MARKET DESK"
+      voice_fallback: "am_michael"
+
+  - slug: celebrity
+    niche: celebrity
+    yt_channel_id: "${YT_CHANNEL_ID_CELEBRITY}"
+    voice_preset: "orpheus:jess"
+    music_genre: "upbeat_pop_beat"
+    gate_policy: "gate_script"
+    script_gate_timeout_hours: 12
+    final_gate_timeout_hours: 72
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 0
+    priority_weight: 5
+    publish_cadence_hours: 6
+    max_daily_uploads: 2
+    enabled: true
+    brand_tokens:
+      font_family: "Outfit"
+      font_file: "Outfit-ExtraBold.ttf"
+      primary_color: "#FFF7ED"
+      active_word_color: "#FB7185"
+      lut_name: "paparazzi_flash_pop.cube"
+      flux_style_anchor: "high-contrast editorial flash photography, red carpet bokeh spotlights, glossy magazine aesthetic"
+      wan_motion_profile: "dynamic quick whip-pan, energetic handheld micro-motion"
+      series_badge_label: "SPOTLIGHT"
+      voice_fallback: "af_nicole"
+
+  - slug: politics-laws
+    niche: politics-laws
+    yt_channel_id: "${YT_CHANNEL_ID_POLITICS_LAWS}"
+    voice_preset: "orpheus:zac"
+    music_genre: "newsroom_underscore"
+    gate_policy: "gate_script_and_final"
+    script_gate_timeout_hours: 18
+    final_gate_timeout_hours: 96
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 0
+    priority_weight: 6
+    publish_cadence_hours: 8
+    max_daily_uploads: 1
+    enabled: true
+    brand_tokens:
+      font_family: "Libre Baskerville"
+      font_file: "LibreBaskerville-Bold.ttf"
+      primary_color: "#F8FAFC"
+      active_word_color: "#FBBF24"
+      lut_name: "broadcast_civics_matte.cube"
+      flux_style_anchor: "photojournalistic documentary lens, neoclassical marble courthouse lighting, muted desaturated contrast"
+      wan_motion_profile: "measured tripod pan, restrained documentary zoom"
+      series_badge_label: "CIVIC DOCKET"
+      voice_fallback: "bm_lewis"
+
+  - slug: science
+    niche: science
+    yt_channel_id: "${YT_CHANNEL_ID_SCIENCE}"
+    voice_preset: "orpheus:mia"
+    music_genre: "ambient_sci_synth"
+    gate_policy: "gate_script_and_final"
+    script_gate_timeout_hours: 24
+    final_gate_timeout_hours: 168
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 1
+    priority_weight: 7
+    publish_cadence_hours: 8
+    max_daily_uploads: 2
+    enabled: true
+    brand_tokens:
+      font_family: "Plus Jakarta Sans"
+      font_file: "PlusJakartaSans-ExtraBold.ttf"
+      primary_color: "#F0FDFA"
+      active_word_color: "#2DD4BF"
+      lut_name: "cosmos_deep_teal.cube"
+      flux_style_anchor: "JWST deep-space astrophotography and electron microscope macro realism, bioluminescent cyan accents, obsidian blacks"
+      wan_motion_profile: "continuous orbital float, weightless micro-parallax drift"
+      series_badge_label: "LAB SIGNAL"
+      voice_fallback: "bf_emma"
+
+  - slug: true-crime
+    niche: true-crime
+    yt_channel_id: "${YT_CHANNEL_ID_TRUE_CRIME}"
+    voice_preset: "orpheus:leah"
+    music_genre: "dark_drone_suspense"
+    gate_policy: "gate_script_and_final"
+    script_gate_timeout_hours: 24
+    final_gate_timeout_hours: 168
+    timeout_action: "expire_and_archive"
+    reserved_daily_slots: 0
+    priority_weight: 7
+    publish_cadence_hours: 8
+    max_daily_uploads: 1
+    enabled: true
+    brand_tokens:
+      font_family: "Oswald"
+      font_file: "Oswald-Bold.ttf"
+      primary_color: "#F4F4F5"
+      active_word_color: "#EF4444"
+      lut_name: "noir_bleach_bypass.cube"
+      flux_style_anchor: "16mm crime documentary bleach-bypass, harsh sodium-vapor streetlight shadows, rain-slicked asphalt"
+      wan_motion_profile: "slow creeping lateral track, subtle forensic zoom-in"
+      series_badge_label: "CASE FILE"
+      voice_fallback: "bf_isabella"

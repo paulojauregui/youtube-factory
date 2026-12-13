@@ -1,0 +1,147 @@
+/*
+ * Dashboard Design Tokens (Milestone M22).
+ *
+ * Sole file under internal/web permitted to contain raw color literals.
+ * Must strictly match docs/DESIGN_SYSTEM.md.
+ *
+ * Pre-conditions: none (pure declaration file; zero external URLs, zero emojis).
+ * Post-conditions: cascade layer order is established once at the top level,
+ * :root declares color-scheme: dark plus every design token, and the
+ * tabular-numeric utility classes are available to later layers.
+ */
+@layer reset, tokens, layout, components, utilities;
+
+@layer tokens {
+  :root {
+    color-scheme: dark;
+
+    /* 1. Broadcast-Neutral Surfaces */
+    --bg-canvas: #0A0A0C;
+    --bg-surface: #121215;
+    --bg-elevated: #1A1A1F;
+    --bg-overlay: #23232A;
+    --bg-video-stage: #000000;
+    --scrim-backdrop: rgba(0, 0, 0, 0.78);
+
+    /* 2. Text Hierarchy */
+    --text-primary: #F2F2F4;
+    --text-secondary: #B4B4BA;
+    --text-muted: #8F8F96;
+    --text-inverse: #0A0A0C;
+
+    /* 3. Borders & Focus */
+    --border-subtle: #242428;
+    --border-default: #34343A;
+    --border-strong: #6D6D73;
+    --focus-ring: #E5E5E8;
+    --focus-ring-offset: 2px;
+
+    /* 4. Semantic Status Triads */
+    --status-approved-fg: #4ADE80;
+    --status-approved-bg: #112419;
+    --status-approved-border: #2E7D4B;
+
+    --status-pending-fg: #FBBF24;
+    --status-pending-bg: #261E0D;
+    --status-pending-border: #8A6618;
+
+    --status-generating-fg: #60A5FA;
+    --status-generating-bg: #101E33;
+    --status-generating-border: #3266AD;
+
+    --status-quota-fg: #C084FC;
+    --status-quota-bg: #211430;
+    --status-quota-border: #7D48BD;
+
+    --status-degraded-fg: #FB923C;
+    --status-degraded-bg: #29180D;
+    --status-degraded-border: #9A4F1C;
+
+    --status-failed-fg: #F87171;
+    --status-failed-bg: #2B1214;
+    --status-failed-border: #AD3A40;
+
+    /* 5. Typography Stacks */
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", "Liberation Mono", Menlo, Consolas, monospace;
+
+    /* 6. Type Scale */
+    --text-xs: 0.75rem;
+    --text-sm: 0.875rem;
+    --text-base: 1rem;
+    --text-lg: 1.125rem;
+    --text-xl: 1.25rem;
+    --text-2xl: 1.5rem;
+
+    --leading-tight: 1.25;
+    --leading-snug: 1.35;
+    --leading-normal: 1.5;
+
+    /* 7. Spacing Scale (4px / 8px rhythm) */
+    --space-0: 0;
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.25rem;
+    --space-6: 1.5rem;
+    --space-8: 2rem;
+    --space-10: 2.5rem;
+    --space-12: 3rem;
+
+    /* 8. Border Radii */
+    --radius-xs: 2px;
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
+    --radius-pill: 9999px;
+
+    /* 9. Z-Index Elevation Layers */
+    --z-base: 0;
+    --z-sticky: 100;
+    --z-drawer: 200;
+    --z-popover: 300;
+    --z-modal: 400;
+    --z-toast: 500;
+    --z-palette: 600;
+
+    /* 10. Motion Tokens */
+    --dur-fast: 120ms;
+    --dur-base: 180ms;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --pulse-generating: 1.6s;
+
+    /* 11. CLS = 0 Geometry & Touch Ergonomics */
+    --stage-aspect: 9 / 16;
+    --stage-max-width: 405px;
+    --stage-max-width-4k: 540px;
+    --queue-card-height: 92px;
+    --quota-strip-height: 52px;
+    --topbar-height: 52px;
+    --mobile-thumbbar-height: 64px;
+    --tap-target-min: 48px;
+    --rail-queue-width: 380px;
+    --rail-inspector-width: 440px;
+    --skeleton-base: #1A1A1F;
+    --skeleton-sheen: #23232A;
+
+    /* 12. Safe-Zone SVG Overlay Tokens */
+    --safezone-dead-fill: rgba(248, 113, 113, 0.20);
+    --safezone-dead-stroke: #F87171;
+    --safezone-thumb-stroke: #FBBF24;
+    --safezone-ass-stroke: #4ADE80;
+  }
+}
+
+@layer utilities {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  .mono-tnum {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+}

@@ -1,0 +1,28 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: youtube-factory-db
+  namespace: youtube-factory
+  labels:
+    app.kubernetes.io/name: youtube-factory
+    app.kubernetes.io/component: database
+spec:
+  instances: 1
+  primaryUpdateStrategy: unsupervised
+  imageName: ghcr.io/cloudnative-pg/postgresql:18-system-trixie
+  storage:
+    size: 10Gi
+    storageClass: openebs-hostpath
+  bootstrap:
+    initdb:
+      database: youtube_factory
+      owner: youtube_factory
+      secret:
+        name: youtube-factory-db-credentials
+      postInitApplicationSQL:
+        - |
+          CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+          ALTER TABLE schema_migrations OWNER TO youtube_factory;

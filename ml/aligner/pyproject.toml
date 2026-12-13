@@ -1,0 +1,80 @@
+[tool.poetry]
+name = "yt-aligner"
+version = "0.1.0"
+description = "2-Pass WhisperX WER QA, wav2vec2 forced aligner, and 1080x1920 safe-zone ASS subtitle writer."
+authors = ["tron-agent-mainframe[bot] <5533130+tron-agent-mainframe[bot]@users.noreply.github.com>"]
+license = "MIT"
+packages = [{ include = "yt_aligner", from = "src" }]
+
+[tool.poetry.dependencies]
+python = ">=3.12,<3.15"
+numpy = "^2.1.0"
+soundfile = "^0.13.0"
+boto3 = "^1.35.0"
+pydantic = "^2.10.0"
+
+# Optional GPU group: only resolved/installed when explicitly requested
+# (`poetry install --with gpu`). PyPI whisperx 3.8.x declares
+# requires_python "<3.14,>=3.10" plus torch~=2.8.0 / torchaudio~=2.8.0, so the
+# per-dependency python markers below keep `poetry lock` solvable while the
+# project python range stays ">=3.12,<3.15".
+[tool.poetry.group.gpu]
+optional = true
+
+[tool.poetry.group.gpu.dependencies]
+faster-whisper = "^1.2.0"
+torch = { version = ">=2.8.0,<2.9.0", python = ">=3.12,<3.14" }
+torchaudio = { version = ">=2.8.0,<2.9.0", python = ">=3.12,<3.14" }
+whisperx = { version = "^3.8.0", python = ">=3.12,<3.14" }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3.0"
+ruff = "^0.11.0"
+mypy = "^1.15.0"
+
+[tool.poetry.scripts]
+yt-aligner = "yt_aligner.aligner:main"
+
+[build-system]
+requires = ["poetry-core>=1.9.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+namespace_packages = true
+
+[[tool.mypy.overrides]]
+module = [
+  "boto3",
+  "boto3.*",
+  "botocore",
+  "botocore.*",
+  "soundfile",
+  "whisperx",
+  "whisperx.*",
+  "faster_whisper",
+  "faster_whisper.*",
+  "torch",
+  "torch.*",
+  "torchaudio",
+  "torchaudio.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

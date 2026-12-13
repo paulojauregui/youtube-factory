@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - 00-namespace.yaml
+  - 01-external-secret.yaml
+  - 02-postgres-cluster.yaml
+  - 03-configmap.yaml
+  - 04-s3-bucket-init-job.yaml
+  - 05-cpu-worker.yaml
+  - 06-dashboard.yaml
+  - 07-service.yaml
+  - 08-schedule-sync-job.yaml
+  - 09-httproute.yaml

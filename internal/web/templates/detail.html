@@ -1,0 +1,321 @@
+{{/*
+  detail.html -- Short Inspector: 9:16 media stage plus script/scene inspector for one workflow.
+
+  Pre-conditions:
+    - Rendered through base.html with the stock Go html/template FuncMap (no custom funcs).
+    - The dot value is web.DetailPageData carrying the field set named by the Orchestrator spec.
+    - status_badge comes from base.html and accepts a plain state string or a DetailBadge value.
+    - Every endpoint/URL field is a same-origin relative path; SafeZone and AudioEnvelope are mounted.
+  Post-conditions:
+    - Emits no raw hex colors, functional color functions, style attributes, inline scripts,
+      absolute URLs, SVG xmlns declarations or emoji.
+    - Emits only shared component classes already defined in components.css.
+    - State "loading" renders fixed-height skeletons so the layout does not shift (CLS = 0).
+*/}}
+
+{{define "title"}}{{if .TopicTitle}}{{.TopicTitle}} -- {{end}}Short Inspector -- Shorts Factory Console{{end}}
+
+{{define "alerts"}}
+{{- if and .ErrorCode (ne .State "error")}}
+<div class="state-banner state-banner--error">
+  <p class="panel__title mono-tnum">{{.ErrorCode}}</p>
+  <p class="min-w-0">{{if .ErrorMessage}}{{.ErrorMessage}}{{else}}The inspector could not build this view.{{end}}</p>
+</div>
+{{- end}}
+{{end}}
+
+{{define "content"}}{{template "detail_workspace" .}}{{end}}
+
+{{define "detail_workspace"}}
+<div id="detail-workspace" class="workspace-grid workspace-grid--detail" data-state="{{.State}}" data-wf-id="{{.WorkflowID}}" data-gate-stage="{{.GateStage}}" data-source="{{.Source}}" data-media-token-endpoint="{{.MediaTokenEndpoint}}">
+  {{- if eq .State "loading"}}
+  {{template "detail_loading"}}
+  {{- else if eq .State "error"}}
+  {{template "detail_error" .}}
+  {{- else if eq .State "empty"}}
+  {{template "detail_empty" .}}
+  {{- else}}
+  {{- if .IsDegraded}}
+  <div class="state-banner state-banner--degraded" role="status" aria-live="polite">
+    <p class="panel__title">Degraded Output</p>
+    <p class="min-w-0">{{if .DegradedReason}}{{.DegradedReason}}{{else}}One or more stages completed at reduced fidelity.{{end}}</p>
+    {{- if .DegradedReasons}}
+    <ul class="min-w-0">
+      {{- range .DegradedReasons}}
+      <li class="mono-tnum">{{.}}</li>
+      {{- end}}
+    </ul>
+    {{- end}}
+  </div>
+  {{- end}}
+  {{template "detail_stage" .}}
+  {{template "detail_inspector_pane" .}}
+  {{template "detail_mobile_thumbbar" .}}
+  {{template "detail_manual_export_dialog" .}}
+  {{- end}}
+</div>
+{{end}}
+
+{{define "detail_loading"}}
+<section class="pane-scroll" aria-busy="true" aria-live="polite" aria-label="Loading 9:16 Media Stage">
+  <h1 class="sr-only">Loading Short Inspector</h1>
+  <div class="skeleton skeleton-stage"></div>
+  <div class="skeleton skeleton-line"></div>
+  <div class="skeleton skeleton-line skeleton-line--meta"></div>
+</section>
+<aside class="pane-scroll pane-inspector" aria-busy="true" aria-live="polite" aria-label="Loading Short Inspector">
+  <div class="panel">
+    <div class="panel__header"><span class="panel__title">Loading run</span></div>
+    <div class="card min-w-0">
+      <div class="skeleton skeleton-line skeleton-line--title"></div>
+      <div class="skeleton skeleton-line skeleton-line--meta"></div>
+      <div class="skeleton skeleton-line"></div>
+      <div class="skeleton skeleton-line"></div>
+      <div class="skeleton skeleton-line skeleton-line--meta"></div>
+    </div>
+  </div>
+</aside>
+{{end}}
+
+{{define "detail_empty"}}
+<section class="pane-scroll">
+  <div class="state-empty">
+    {{- if .NotFound}}
+    <h1 class="page-title">Run Not Found</h1>
+    <p class="min-w-0">No workflow matches the requested identifier.</p>
+    <a class="btn btn--secondary" href="/review">Back to /review</a>
+    {{- else}}
+    <h1 class="page-title">Awaiting Stage 4A Artifacts</h1>
+    {{- if .TopicTitle}}
+    <p class="panel__title min-w-0">{{.TopicTitle}}</p>
+    {{- end}}
+    {{template "status_badge" .StatusBadge}}
+    <p class="min-w-0">Script, narration and keyframes are not published for this run yet. Re-run stage 4A to populate the stage.</p>
+    <a class="btn btn--secondary" href="/review">Back to /review</a>
+    {{- end}}
+  </div>
+</section>
+{{end}}
+
+{{define "detail_error"}}
+<section class="pane-scroll">
+  <div class="state-banner state-banner--error" role="alert" aria-live="assertive">
+    <h1 class="page-title mono-tnum">{{if .ErrorCode}}{{.ErrorCode}}{{else}}RENDER_FAILURE{{end}}</h1>
+    <p class="min-w-0">{{if .ErrorMessage}}{{.ErrorMessage}}{{else}}The inspector failed while building this view.{{end}}</p>
+    <p class="telemetry-pill mono-tnum">{{if .WorkflowID}}{{.WorkflowID}}{{else}}no workflow{{end}}</p>
+    <a class="btn btn--secondary" href="/review/{{.WorkflowID}}">Retry</a>
+  </div>
+</section>
+{{end}}
+
+{{define "detail_stage"}}
+<section class="pane-scroll" aria-label="9:16 Media Stage">
+  <header class="panel__header min-w-0">
+    <h1 class="page-title min-w-0">{{if .TopicTitle}}{{.TopicTitle}}{{else}}Short Inspector{{end}}</h1>
+    <a class="btn btn--ghost" href="/review">Back to /review</a>
+    {{- if .PrevWorkflowID}}
+    <a class="btn btn--ghost" href="/review/{{.PrevWorkflowID}}" rel="prev">Previous</a>
+    {{- end}}
+    {{- if .NextWorkflowID}}
+    <a class="btn btn--ghost" href="/review/{{.NextWorkflowID}}" rel="next">Next</a>
+    {{- end}}
+    {{template "status_badge" .StatusBadge}}
+    {{template "status_badge" .ProvenanceBadge}}
+  </header>
+  <ul class="telemetry-group min-w-0">
+    <li class="telemetry-pill tnum">Duration {{if .DurationFormatted}}{{.DurationFormatted}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">Size {{if .FinalSizeFormatted}}{{.FinalSizeFormatted}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">WER {{if .WERFormatted}}{{.WERFormatted}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">Window {{if .GPUWindowLabel}}{{.GPUWindowLabel}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">Quota {{.QuotaUsed}} / {{.QuotaLimit}}</li>
+    <li class="telemetry-pill tnum">Now {{if .NowPT}}{{.NowPT}}{{else}}n/a{{end}}</li>
+    {{- if .IsFragment}}
+    <li class="telemetry-pill tnum">Fragment</li>
+    {{- end}}
+    <li class="telemetry-pill tnum min-w-0">
+      {{- if .ExpiryFrozen}}
+      <span class="tnum">EXPIRY FROZEN</span>
+      {{- else}}
+      {{- if .ExpiringBadge}}
+      <span class="telemetry-pill tnum">{{.ExpiringBadge}}</span>
+      {{- end}}
+      {{- if .IsExpiringSoon}}
+      <span class="tnum">{{if .TimeoutActionHint}}{{.TimeoutActionHint}}{{else}}Act before the media token lapses.{{end}}</span>
+      {{- end}}
+      {{- end}}
+    </li>
+  </ul>
+  <div class="video-stage" data-media-token="{{.MediaToken}}" data-media-token-expires-at="{{.MediaTokenExpiresAt}}" data-channel="{{.ChannelSlug}}" data-channel-font="{{.ChannelFontFamily}}" data-word-sync-focus="{{.SafeZone.WordSyncFocus}}">
+    {{template "detail_stage_media" .}}
+    {{template "detail_safezone_svg" .SafeZone}}
+  </div>
+  {{- if .NarrationAudioURL}}
+  <audio controls preload="metadata" src="{{.NarrationAudioURL}}" aria-label="Narration audio"></audio>
+  {{- end}}
+  <div class="panel__header" role="group" aria-label="Stage transport controls">
+    <button type="button" class="btn btn--secondary" data-toggle="safe_zone" aria-pressed="{{if .SafeZone.Visible}}true{{else}}false{{end}}"><span data-toggle-label="safe_zone">{{.SafeZone.Label}}</span> <kbd class="kbd">s</kbd></button>
+    <button type="button" class="btn btn--secondary" data-toggle="audio_mode" aria-pressed="{{if ne .AudioMode "final_mix"}}true{{else}}false{{end}}"><span data-toggle-label="audio_mode">{{.AudioModeLabel}}</span> <kbd class="kbd">m</kbd></button>
+    <span class="telemetry-pill tnum">{{if .WordTimingsAvailable}}Word sync ready{{else}}Word sync unavailable{{end}}</span>
+    {{- if and .HasKeyframes .ContactSheetURL}}
+    <a class="btn btn--ghost" href="{{.ContactSheetURL}}">Contact sheet</a>
+    {{- end}}
+  </div>
+  {{- if .AudioEnvelope.Available}}
+  <figure class="panel min-w-0">
+    <svg viewBox="{{.AudioEnvelope.ViewBox}}" role="img" aria-label="Audio loudness and ducking envelope">
+      {{- range .AudioEnvelope.NarrationBars}}
+      <rect class="audio-envelope-bar" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}"></rect>
+      {{- end}}
+      {{- if .AudioEnvelope.DuckingPoints}}
+      <polyline points="{{.AudioEnvelope.DuckingPoints}}" fill="none" stroke="currentColor"></polyline>
+      {{- end}}
+    </svg>
+    <figcaption class="telemetry-pill tnum">{{if .AudioEnvelope.TargetLUFSLabel}}{{.AudioEnvelope.TargetLUFSLabel}}{{else}}target n/a{{end}} {{if .AudioEnvelope.DurationLabel}}{{.AudioEnvelope.DurationLabel}}{{else}}duration n/a{{end}}</figcaption>
+  </figure>
+  {{- end}}
+</section>
+{{end}}
+
+{{define "detail_stage_media"}}
+{{- if .HasVideo}}
+<video class="video-stage__media" controls preload="metadata" src="{{.FinalVideoURL}}"{{if .ThumbnailURL}} poster="{{.ThumbnailURL}}"{{end}}></video>
+{{- else if and .SelectedScene .SelectedScene.KeyframeURL}}
+<img class="video-stage__media" src="{{.SelectedScene.KeyframeURL}}" alt="Keyframe preview">
+{{- else if .ContactSheetURL}}
+<img class="video-stage__media" src="{{.ContactSheetURL}}" alt="Contact sheet preview">
+{{- end}}
+{{end}}
+
+{{define "detail_safezone_svg"}}
+{{- with .}}
+<svg class="safezone-overlay{{if not .Visible}} hidden{{end}}" viewBox="{{if .ViewBox}}{{.ViewBox}}{{else}}0 0 1080 1920{{end}}" preserveAspectRatio="xMidYMid meet" aria-hidden="true" data-safezone-mode="{{.Mode}}">
+  {{- range .DeadZones}}
+  <rect class="{{.Class}}" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}" data-label="{{.Label}}"></rect>
+  {{- end}}
+  {{- range .SafeGuides}}
+  <rect class="{{.Class}}" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}"{{if .DashArray}} stroke-dasharray="{{.DashArray}}"{{end}} data-label="{{.Label}}"></rect>
+  {{- end}}
+</svg>
+{{- end}}
+{{end}}
+
+{{define "detail_inspector_pane"}}
+<aside class="pane-scroll pane-inspector" aria-label="Short Inspector">
+  <section class="panel">
+    <div class="panel__header min-w-0">
+      <h2 class="panel__title">Script</h2>
+      <span class="telemetry-pill">Gate {{if .GateStage}}{{.GateStage}}{{else}}script{{end}}</span>
+      {{- if .GateVersion}}
+      <span class="telemetry-pill mono-tnum">gate v{{.GateVersion}}</span>
+      {{- end}}
+      {{- if .IsReadOnly}}
+      <span class="telemetry-pill">Read only</span>
+      {{- end}}
+      {{- if .IsTelegramHandoff}}
+      <span class="telemetry-pill">Telegram handoff</span>
+      {{- end}}
+    </div>
+    <div class="card min-w-0">
+      <h3 class="panel__title min-w-0">{{if .ScriptTitle}}{{.ScriptTitle}}{{else}}{{if .TopicTitle}}{{.TopicTitle}}{{else}}Untitled script{{end}}{{end}}</h3>
+      {{- if .Hook}}
+      <p class="min-w-0">{{.Hook}}</p>
+      {{- end}}
+      {{- if .Description}}
+      <p class="min-w-0">{{.Description}}</p>
+      {{- end}}
+      {{- if .TagsText}}
+      <p class="mono-tnum min-w-0">{{.TagsText}}</p>
+      {{- end}}
+      <p class="telemetry-pill tnum">{{if .RunState}}{{.RunState}}{{else}}unknown{{end}} {{if .Source}}{{.Source}}{{else}}unknown source{{end}}</p>
+      {{- if .NextEligiblePT}}
+      <p class="telemetry-pill tnum">Next eligible {{.NextEligiblePT}}</p>
+      {{- end}}
+      {{- if and .HasKeyframes .DownloadThumbnailURL}}
+      <a class="btn btn--ghost" href="{{.DownloadThumbnailURL}}">Download thumbnail</a>
+      {{- end}}
+    </div>
+  </section>
+  <section class="panel">
+    <div class="panel__header min-w-0">
+      <h2 class="panel__title">Scenes</h2>
+      <span class="telemetry-pill tnum">{{len .Scenes}} scenes</span>
+    </div>
+    {{- if not .Scenes}}
+    <p class="state-empty">No scene breakdown has been published for this run.</p>
+    {{- end}}
+    {{- range .Scenes}}
+    <article class="card min-w-0" data-scene-number="{{.Number}}" data-start-sec="{{.StartSec}}"{{if .Selected}} aria-current="true"{{end}}>
+      <div class="panel__header min-w-0">
+        <h3 class="panel__title">Scene {{.Number}}</h3>
+        <span class="telemetry-pill tnum">{{.StartFormatted}} + {{.DurationFormatted}} ({{.DurationSec}}s)</span>
+        {{- if .IsDegraded}}
+        {{template "status_badge" "degraded"}}
+        {{- end}}
+      </div>
+      <p class="min-w-0">{{if .Narration}}{{.Narration}}{{else}}No narration recorded for this scene.{{end}}</p>
+      {{- if .VisualPrompt}}
+      <p class="mono-tnum min-w-0">{{.VisualPrompt}}</p>
+      {{- end}}
+      {{- if .KeyframeURL}}
+      <img class="video-stage__media" src="{{.KeyframeURL}}" alt="Scene {{.Number}} keyframe">
+      {{- end}}
+      {{- if .ActiveVersion}}
+      <span class="telemetry-pill mono-tnum">active {{.ActiveVersion}}</span>
+      {{- end}}
+      {{- range .VersionPills}}
+      <span class="telemetry-pill mono-tnum">{{.}}</span>
+      {{- end}}
+    </article>
+    {{- end}}
+  </section>
+  {{template "inspector_panels" .Panels}}
+  {{- if not .IsReadOnly}}
+  <section class="panel" aria-label="Manual Export">
+    <div class="card min-w-0">
+      <button type="button" class="btn btn--secondary" data-dialog-target="manual-export-dialog">Manual Studio Export</button>
+    </div>
+  </section>
+  {{- end}}
+</aside>
+{{end}}
+
+{{define "detail_mobile_thumbbar"}}
+{{- if not .IsReadOnly}}
+<div class="mobile-thumbbar" aria-label="Mobile Triage Actions">
+  <button type="button" class="btn btn--danger btn--touch" data-action="reject">Reject</button>
+  <button type="button" class="btn btn--approve btn--touch" data-action="approve">{{if .ApproveLabel}}{{.ApproveLabel}}{{else}}Approve{{end}}</button>
+</div>
+{{- end}}
+{{end}}
+
+{{define "detail_manual_export_dialog"}}
+<dialog id="manual-export-dialog" class="modal-dialog" aria-labelledby="manual-export-title">
+  <div class="modal-dialog__header">
+    <h2 id="manual-export-title" class="modal-dialog__title">Manual Studio Export</h2>
+    <form method="dialog">
+      <button type="submit" class="btn btn--ghost" aria-label="Close dialog">Esc</button>
+    </form>
+  </div>
+  <div class="modal-dialog__body min-w-0">
+    <p class="min-w-0">Download the final mix, upload it from Studio, then record the published identifier below.</p>
+    {{- if .DownloadVideoURL}}
+    <a class="btn btn--secondary" href="{{.DownloadVideoURL}}" download>Download final video</a>
+    {{- end}}
+    <label for="manual-title">Title</label>
+    <input id="manual-title" class="input" type="text" value="{{if .ScriptTitle}}{{.ScriptTitle}}{{else}}{{.TopicTitle}}{{end}}" readonly>
+    <label for="manual-description">Description</label>
+    <textarea id="manual-description" class="textarea" rows="4" readonly>{{.Description}}</textarea>
+    {{- if .TagsText}}
+    <p class="mono-tnum min-w-0">{{.TagsText}}</p>
+    {{- end}}
+  </div>
+  <div class="modal-dialog__footer">
+    <form method="post" action="{{.ManualUploadEndpoint}}">
+      <input type="hidden" name="wf_id" value="{{.WorkflowID}}">
+      <label for="manual-video-id">Published video identifier</label>
+      <input id="manual-video-id" name="video_id" class="input" type="text" required>
+      <button type="submit" class="btn btn--primary">Mark Manually Uploaded</button>
+    </form>
+  </div>
+</dialog>
+{{end}}

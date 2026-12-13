@@ -1,0 +1,653 @@
+{{/*
+  Review Queue Rail, PT Quota Strip and 5-State Partials (Milestone M24).
+
+  Overrides the base.html blocks "title", "quota_strip", "alerts" and
+  "content", and defines the queue partials "queue_quota_strip",
+  "queue_workspace", "queue_loading", "queue_empty", "queue_error",
+  "queue_degraded_banner", "queue_backpressure_banner", "queue_triage_tier",
+  "queue_slots_tier" and "queue_deferred_tier".
+
+  Pre-conditions:
+    - Parsed together with "base.html" by html/template with no custom
+      FuncMap, so only built-in actions and the base "status_badge" triad are
+      reachable; no dict, map or formatting helper is ever called.
+    - Executed with a web.QueuePageData value (or its zero value) whose State
+      is one of "empty", "loading", "nominal", "degraded" or "error", whose
+      Quota carries the six-cell SlotSegments rail, and whose TodaySlots carry
+      BadgeKey values accepted by "status_badge".
+    - IsFragment is true only for the HTMX "/review/fragment" rendering, which
+      never renders the document shell, so the out-of-band "#quota-strip" swap
+      cannot duplicate that element id in one document.
+    - Every QUOTA_DEFERRED row carries ExpiryFrozen true and the fixed
+      "EXPIRY FROZEN" label, and exposes no countdown source, so the
+      timer-freeze invariant holds for the whole backlog tier.
+    - Every number that the view model exposes is already a formatted or
+      comma-grouped string or integer, so the template never re-derives it.
+
+  Post-conditions:
+    - section#quota-strip is labelled "Pacific Time Quota and GPU Window" and
+      reports daily uploads used and limit, the six-cell slot rail,
+      comma-grouped API units with the per-upload cost, the PT reset
+      countdown, the next dispatch label, the GPU window pill and the htmx
+      refresh indicator.
+    - The alert region renders the OAuth expiry banner, its affected channel
+      slugs and the repair link whenever the alert code is set; the fragment
+      rendering repeats that banner inside "#queue-workspace" so polled swaps
+      still surface it.
+    - div#queue-workspace is a workspace-grid polling "/review/fragment" every
+      15 seconds that dispatches on State to the loading, error, empty,
+      degraded or nominal composition, and the nominal and degraded
+      compositions always render the triage, slots and deferred tiers.
+    - Every count, unit, rank, countdown, duration and size is wrapped in a
+      tabular-numeral utility, every status is a status_badge triad, every
+      dialog owns a labelled heading and a dialog-method close form, and no
+      inline style attribute, script element, absolute URL, XML namespace, raw
+      colour literal or emoji is emitted.
+*/}}
+
+{{define "title"}}Review Queue -- Shorts Factory Console{{end}}
+
+{{define "quota_strip"}}{{template "queue_quota_strip" .}}{{end}}
+
+{{define "alerts"}}
+  {{- with .OAuthAlert }}
+    {{- if .Code }}
+      <div class="state-banner state-banner--error">
+        <div class="min-w-0">
+          <strong>{{.Code}}</strong>
+          <p>{{.Message}}</p>
+          {{- if .ChannelSlugs }}
+          <p class="queue-card__meta">
+            <span>Affected channels</span>
+            {{- range .ChannelSlugs }}
+            <span class="telemetry-pill">{{.}}</span>
+            {{- end }}
+          </p>
+          {{- end }}
+        </div>
+        <div class="min-w-0">
+          <a class="btn btn--secondary" href="/channels">Repair OAuth in /channels</a>
+        </div>
+      </div>
+    {{- end }}
+  {{- end }}
+{{- end}}
+
+{{define "content"}}{{template "queue_workspace" .}}{{end}}
+
+{{/*
+  PT quota and GPU window strip.
+
+  Pre-conditions:
+    - Data is QueuePageData; Quota.SlotSegments normally carries the six
+      daily cells and ResetLabel, NextDispatchLabel and the comma-grouped unit
+      strings are preformatted.
+
+  Post-conditions:
+    - Emits section#quota-strip with the daily upload count, the six discrete
+      slot blocks, the consumed unit budget with the per-upload cost, the PT
+      reset countdown, the next dispatch label, the GPU window pill and the
+      htmx refresh indicator.
+    - Adds hx-swap-oob="outerHTML" only when IsFragment is true so polled
+      fragments refresh the strip without a second element id.
+*/}}
+{{define "queue_quota_strip" -}}
+<section id="quota-strip" class="quota-strip" aria-label="Pacific Time Quota and GPU Window"{{if .IsFragment}} hx-swap-oob="outerHTML"{{end}}>
+  <div class="min-w-0">
+    <p class="sr-only">Daily Uploads Used</p>
+    <span class="telemetry-pill">Daily Uploads <span class="tnum">{{.Quota.UploadsUsed}} / {{.Quota.UploadsLimit}}</span></span>
+    <span class="min-w-0" role="group" aria-label="Daily upload slot rail">
+      {{- range .Quota.SlotSegments }}
+      <span class="telemetry-pill tnum">Slot {{.Index}} {{.Status}}</span>
+      {{- else }}
+      <span class="telemetry-pill tnum">Slot 1 OPEN</span>
+      <span class="telemetry-pill tnum">Slot 2 OPEN</span>
+      <span class="telemetry-pill tnum">Slot 3 OPEN</span>
+      <span class="telemetry-pill tnum">Slot 4 OPEN</span>
+      <span class="telemetry-pill tnum">Slot 5 OPEN</span>
+      <span class="telemetry-pill tnum">Slot 6 OPEN</span>
+      {{- end }}
+    </span>
+  </div>
+
+  <div class="min-w-0">
+    <p class="sr-only">API Units Consumed</p>
+    <span class="telemetry-pill">API Units <span class="tnum">{{.Quota.UnitsConsumedFormatted}} / {{.Quota.UnitsLimitFormatted}} units</span></span>
+    <span class="telemetry-pill tnum">{{.Quota.UploadCostFormatted}} / upload</span>
+  </div>
+
+  <div class="min-w-0">
+    <p class="sr-only">Pacific Time Quota Reset</p>
+    <span class="telemetry-pill">PT Reset <span class="mono-tnum">{{.Quota.ResetLabel}}</span></span>
+    <span class="telemetry-pill tnum">Next dispatch: {{.Quota.NextDispatchLabel}}</span>
+  </div>
+
+  <div class="min-w-0">
+    <span class="telemetry-pill tnum">{{.GPUWindowLabel}}</span>
+    <span id="queue-loading-indicator" class="htmx-indicator telemetry-pill">Refreshing...</span>
+  </div>
+</section>
+{{- end}}
+
+{{/*
+  Queue workspace root and 5-state dispatcher.
+
+  Pre-conditions:
+    - Data is QueuePageData; State is the resolved view state and IsFragment
+      marks the HTMX fragment rendering.
+
+  Post-conditions:
+    - Emits the out-of-band quota strip first when IsFragment is true, then
+      div#queue-workspace carrying data-state and the 15 second poll bindings
+      targeting itself through the queue loading indicator.
+    - Dispatches loading, error, empty, degraded and nominal to their partials
+      and renders the backpressure banner whenever ShowBackpressure is set.
+*/}}
+{{define "queue_workspace" -}}
+{{- if .IsFragment }}{{template "queue_quota_strip" .}}{{ end -}}
+<div id="queue-workspace" class="workspace-grid" data-state="{{.State}}" hx-get="/review/fragment" hx-trigger="every 15s" hx-target="#queue-workspace" hx-swap="outerHTML" hx-indicator="#queue-loading-indicator">
+  {{- if .IsFragment }}
+    {{- with .OAuthAlert }}
+      {{- if .Code }}
+      <div class="state-banner state-banner--error" role="alert" aria-live="assertive" aria-atomic="true">
+        <div class="min-w-0">
+          <strong>{{.Code}}</strong>
+          <p>{{.Message}}</p>
+          {{- if .ChannelSlugs }}
+          <p class="queue-card__meta">
+            <span>Affected channels</span>
+            {{- range .ChannelSlugs }}
+            <span class="telemetry-pill">{{.}}</span>
+            {{- end }}
+          </p>
+          {{- end }}
+        </div>
+        <div class="min-w-0">
+          <a class="btn btn--secondary" href="/channels">Repair OAuth in /channels</a>
+        </div>
+      </div>
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  <h1 class="page-title sr-only">Review Queue</h1>
+
+  {{- if eq .State "loading" }}
+    {{- template "queue_loading" . }}
+  {{- else if eq .State "error" }}
+    {{- template "queue_error" . }}
+  {{- else if eq .State "empty" }}
+    {{- if .ShowBackpressure }}{{ template "queue_backpressure_banner" . }}{{ end }}
+    {{- template "queue_empty" . }}
+  {{- else if eq .State "degraded" }}
+    {{- template "queue_degraded_banner" . }}
+    {{- if .ShowBackpressure }}{{ template "queue_backpressure_banner" . }}{{ end }}
+    {{- template "queue_triage_tier" . }}
+    {{- template "queue_slots_tier" . }}
+    {{- template "queue_deferred_tier" . }}
+  {{- else }}
+    {{- if .ShowBackpressure }}{{ template "queue_backpressure_banner" . }}{{ end }}
+    {{- template "queue_triage_tier" . }}
+    {{- template "queue_slots_tier" . }}
+    {{- template "queue_deferred_tier" . }}
+  {{- end }}
+</div>
+{{- end}}
+
+{{/*
+  Loading skeleton.
+
+  Pre-conditions:
+    - Data is QueuePageData in the loading state; no live values may be
+      rendered, because every field can still hold a stale or zero value.
+
+  Post-conditions:
+    - Emits an aria-busy status region containing one quota strip skeleton,
+      exactly five queue card skeletons (thumb, title and meta lines) and
+      exactly six slot card skeletons, all size-reserved for CLS = 0.
+*/}}
+{{define "queue_loading" -}}
+<section class="panel" role="status" aria-busy="true" aria-label="Loading review queue">
+  <p class="sr-only">Loading the review queue. Live quota, triage and slot values arrive shortly.</p>
+  <div class="skeleton skeleton-quota-strip" aria-hidden="true"></div>
+
+  <div class="panel__header">
+    <p class="panel__title">Needs Triage</p>
+    <span class="telemetry-pill">Loading</span>
+  </div>
+  <div class="min-w-0" aria-hidden="true">
+    <article class="skeleton-queue-card">
+      <span class="skeleton skeleton-queue-thumb"></span>
+      <div class="queue-card__body">
+        <span class="skeleton skeleton-line skeleton-line--title"></span>
+        <span class="skeleton skeleton-line skeleton-line--meta"></span>
+      </div>
+    </article>
+    <article class="skeleton-queue-card">
+      <span class="skeleton skeleton-queue-thumb"></span>
+      <div class="queue-card__body">
+        <span class="skeleton skeleton-line skeleton-line--title"></span>
+        <span class="skeleton skeleton-line skeleton-line--meta"></span>
+      </div>
+    </article>
+    <article class="skeleton-queue-card">
+      <span class="skeleton skeleton-queue-thumb"></span>
+      <div class="queue-card__body">
+        <span class="skeleton skeleton-line skeleton-line--title"></span>
+        <span class="skeleton skeleton-line skeleton-line--meta"></span>
+      </div>
+    </article>
+    <article class="skeleton-queue-card">
+      <span class="skeleton skeleton-queue-thumb"></span>
+      <div class="queue-card__body">
+        <span class="skeleton skeleton-line skeleton-line--title"></span>
+        <span class="skeleton skeleton-line skeleton-line--meta"></span>
+      </div>
+    </article>
+    <article class="skeleton-queue-card">
+      <span class="skeleton skeleton-queue-thumb"></span>
+      <div class="queue-card__body">
+        <span class="skeleton skeleton-line skeleton-line--title"></span>
+        <span class="skeleton skeleton-line skeleton-line--meta"></span>
+      </div>
+    </article>
+  </div>
+
+  <div class="panel__header">
+    <p class="panel__title">Today's 6 Slots</p>
+    <span class="telemetry-pill">Loading</span>
+  </div>
+  <div class="grid-slots" aria-hidden="true">
+    <div class="skeleton skeleton-slot-card"></div>
+    <div class="skeleton skeleton-slot-card"></div>
+    <div class="skeleton skeleton-slot-card"></div>
+    <div class="skeleton skeleton-slot-card"></div>
+    <div class="skeleton skeleton-slot-card"></div>
+    <div class="skeleton skeleton-slot-card"></div>
+  </div>
+</section>
+{{- end}}
+
+{{/*
+  Empty state.
+
+  Pre-conditions:
+    - Data is QueuePageData in the empty state, which the handler only selects
+      after triage, deferred, slot and upload counters are all zero.
+
+  Post-conditions:
+    - Emits .state-empty with a non-colour check glyph, the fixed clear
+      message, the next schedule-sync discovery label in tabular numerals and
+      same-origin links to the channels and analytics routes.
+*/}}
+{{define "queue_empty" -}}
+<section class="state-empty" role="status" aria-live="polite" aria-label="Review queue empty">
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.5 8.2L7.2 9.9L10.8 6.3"/></svg>
+  <p>Triage Queue Clear -- 0 Shorts awaiting review</p>
+  <p class="tnum">Next discovery sweep: {{.NextDiscoveryLabel}}</p>
+  <p class="queue-card__meta">
+    <a class="btn btn--secondary" href="/channels">Manage Channels</a>
+    <a class="btn btn--secondary" href="/analytics">Review Analytics</a>
+  </p>
+</section>
+{{- end}}
+
+{{/*
+  Error state.
+
+  Pre-conditions:
+    - Data is QueuePageData in the error state with ErrorCode and ErrorMessage
+      classified by the handler.
+
+  Post-conditions:
+    - Emits an assertive error banner naming the code and message, a retry
+      control that refetches "/review/fragment" into "#queue-workspace", and
+      the OAuth repair call to action only when ShowOAuthRepairCTA is set.
+*/}}
+{{define "queue_error" -}}
+<section class="state-banner state-banner--error" role="alert" aria-live="assertive" aria-atomic="true" aria-label="Queue backend error">
+  <div class="min-w-0">
+    <strong>{{.ErrorCode}}</strong>
+    <p>{{.ErrorMessage}}</p>
+  </div>
+  <div class="min-w-0">
+    <button type="button" class="btn btn--secondary" hx-get="/review/fragment" hx-target="#queue-workspace" hx-swap="outerHTML">Retry Connection</button>
+    {{- if .ShowOAuthRepairCTA }}
+    <a class="btn btn--primary" href="/channels">Repair OAuth in /channels</a>
+    {{- end }}
+  </div>
+</section>
+{{- end}}
+
+{{/*
+  Degraded pipeline banner.
+
+  Pre-conditions:
+    - Data is QueuePageData in the degraded state; DegradedMessages carries the
+      operator-facing fallback and refresh-delay descriptions.
+
+  Post-conditions:
+    - Emits a polite amber banner with the degraded status triad and one line
+      per degraded message, falling back to the refresh-delay wording when the
+      view model carries none.
+*/}}
+{{define "queue_degraded_banner" -}}
+<section class="state-banner state-banner--degraded" role="status" aria-live="polite" aria-label="Degraded render pipeline">
+  <div class="min-w-0">
+    {{- template "status_badge" "degraded" }}
+    <strong>DEGRADED PIPELINE</strong>
+    {{- if .DegradedMessages }}
+      {{- range .DegradedMessages }}
+      <p>{{.}}</p>
+      {{- end }}
+    {{- else }}
+    <p>Live queue refresh delayed -- retrying in 15s</p>
+    {{- end }}
+  </div>
+</section>
+{{- end}}
+
+{{/*
+  Generation backpressure banner.
+
+  Pre-conditions:
+    - Data is QueuePageData with ShowBackpressure set; Backpressure totals are
+      computed over all runs before user filters are applied.
+
+  Post-conditions:
+    - Emits a polite degraded banner with the degraded triad, the explicit
+      BACKPRESSURE WARNING label, the queued total against the cap in tabular
+      numerals, and one backlog line per channel with its OAuth status,
+      schedule pause/resume HTMX toggle form and dispatch policy.
+*/}}
+{{define "queue_backpressure_banner" -}}
+<section class="state-banner state-banner--degraded" role="status" aria-live="polite" aria-label="Generation backpressure">
+  <div class="min-w-0">
+    {{- template "status_badge" "degraded" }}
+    <strong>BACKPRESSURE WARNING</strong>
+    <span class="tnum">{{.Backpressure.TotalQueued}} queued &gt; {{.Backpressure.Cap}} cap</span>
+  </div>
+  {{- if .Backpressure.Channels }}
+  <ul class="queue-card__meta">
+    {{- range .Backpressure.Channels }}
+    <li class="queue-card__meta">
+      <span class="telemetry-pill">{{.Slug}}</span>
+      <span>{{.Niche}}</span>
+      <span class="telemetry-pill tnum">{{.QueuedCount}} queued</span>
+      <span class="telemetry-pill">{{.OAuthStatus}}</span>
+      {{- if .SchedulePaused }}
+      <form method="post" action="/api/channels/{{.Slug}}/schedule-resume" hx-post="/api/channels/{{.Slug}}/schedule-resume" hx-target="#queue-workspace" hx-swap="outerHTML"><button type="submit" class="btn btn--secondary">Resume Schedule</button></form>
+      {{- else }}
+      <form method="post" action="/api/channels/{{.Slug}}/schedule-pause" hx-post="/api/channels/{{.Slug}}/schedule-pause" hx-target="#queue-workspace" hx-swap="outerHTML"><button type="submit" class="btn btn--secondary">Pause Schedule</button></form>
+      {{- end }}
+      <span class="telemetry-pill tnum">Res {{.ReservedDailySlots}}</span>
+      <span class="telemetry-pill tnum">Wt {{.PriorityWeight}}</span>
+      <span class="telemetry-pill tnum">Cadence {{.PublishCadenceHours}}h</span>
+      <span class="telemetry-pill tnum">Max {{.MaxDailyUploads}}/d</span>
+    </li>
+    {{- end }}
+  </ul>
+  {{- end }}
+</section>
+{{- end}}
+
+{{/*
+  Tier 1: Needs Triage.
+
+  Pre-conditions:
+    - Data is QueuePageData; TriageItems are already filtered, expiring-first
+      sorted rows and Filter echoes the normalized request filter.
+
+  Post-conditions:
+    - Emits section.panel labelled "Needs Triage" with a filter card that
+      preserves channel, gate, provenance and query values and pushes the
+      filtered URL, and one focusable queue card per triage row carrying the
+      pending triad, gate label, provenance class with its degraded reason,
+      the expiring badge, the timeout hint, the rank and the inspect link.
+*/}}
+{{define "queue_triage_tier" -}}
+<section class="panel" aria-label="Needs Triage">
+  <header class="panel__header">
+    <h2 class="panel__title">Needs Triage</h2>
+    <span class="telemetry-pill tnum">{{len .TriageItems}} awaiting review</span>
+  </header>
+
+  <form class="card" method="get" action="/review" hx-get="/review" hx-target="#queue-workspace" hx-swap="outerHTML" hx-push-url="true" aria-label="Filter triage queue">
+    <div class="panel__header">
+      <p class="panel__title">Filters</p>
+      <button type="submit" class="btn btn--secondary">Apply Filters</button>
+    </div>
+    <div class="min-w-0">
+      <label class="sr-only" for="filter-channel">Channel slug</label>
+      <input class="input" id="filter-channel" name="channel" type="search" autocomplete="off" placeholder="Channel slug" value="{{.Filter.Channel}}">
+    </div>
+    <div class="min-w-0">
+      <label class="sr-only" for="filter-gate">Gate</label>
+      <select class="select" id="filter-gate" name="gate">
+        <option value="all"{{if or (not .Filter.Gate) (eq .Filter.Gate "all")}} selected{{end}}>All Gates</option>
+        <option value="script"{{if or (eq .Filter.Gate "script") (eq .Filter.Gate "AWAITING_SCRIPT_GATE")}} selected{{end}}>Script Gate</option>
+        <option value="final"{{if or (eq .Filter.Gate "final") (eq .Filter.Gate "AWAITING_FINAL_REVIEW")}} selected{{end}}>Final Gate</option>
+      </select>
+    </div>
+    <div class="min-w-0">
+      <label class="sr-only" for="filter-provenance">Render provenance</label>
+      <select class="select" id="filter-provenance" name="provenance">
+        <option value="all"{{if or (not .Filter.Provenance) (eq .Filter.Provenance "all")}} selected{{end}}>All Provenance</option>
+        <option value="pending"{{if eq .Filter.Provenance "pending"}} selected{{end}}>Pending</option>
+        <option value="wan22_a14b"{{if eq .Filter.Provenance "wan22_a14b"}} selected{{end}}>wan22_a14b</option>
+        <option value="wan22_ti2v_5b"{{if eq .Filter.Provenance "wan22_ti2v_5b"}} selected{{end}}>wan22_ti2v_5b</option>
+        <option value="stock_fallback"{{if eq .Filter.Provenance "stock_fallback"}} selected{{end}}>stock_fallback</option>
+        <option value="mixed_degraded"{{if eq .Filter.Provenance "mixed_degraded"}} selected{{end}}>mixed_degraded</option>
+      </select>
+    </div>
+    <div class="min-w-0">
+      <label class="sr-only" for="filter-q">Search</label>
+      <input class="input" id="filter-q" name="q" type="search" autocomplete="off" placeholder="Topic, channel, or workflow ID" value="{{.Filter.Query}}">
+    </div>
+  </form>
+
+  {{- range .TriageItems }}
+  <article class="queue-card" data-wf-id="{{.WorkflowID}}" tabindex="0">
+    <span class="queue-card__thumb" aria-hidden="true"></span>
+    <div class="queue-card__body min-w-0">
+      <p class="queue-card__title truncate-2">{{.TopicTitle}}</p>
+      <div class="queue-card__meta">
+        <span class="telemetry-pill">{{.ChannelSlug}}</span>
+        {{- template "status_badge" "pending" }}
+        <span>{{.GateLabel}}</span>
+        {{- if .IsDegradedProvenance }}
+        <span title="{{.DegradedReason}}">{{template "status_badge" "degraded"}} {{.RenderProvenance}}</span>
+        {{- else }}
+        <span>{{.RenderProvenance}}</span>
+        {{- end }}
+        {{- if .IsExpiringSoon }}
+        <span class="telemetry-pill tnum">{{.ExpiringBadgeLabel}}</span>
+        {{- end }}
+        <span class="tnum">{{.TimeoutActionHint}}</span>
+        <span class="tnum">Rank {{.PriorityRank}}</span>
+      </div>
+      <p class="queue-card__meta">
+        <a class="btn btn--secondary" href="/review/{{.WorkflowID}}?gate={{.GateParam}}">Inspect</a>
+      </p>
+    </div>
+  </article>
+  {{- else }}
+  <p class="queue-card__meta">No Shorts are waiting at a script or final gate.</p>
+  {{- end }}
+</section>
+{{- end}}
+
+{{/*
+  Tier 2A: Today's 6 Slots.
+
+  Pre-conditions:
+    - Data is QueuePageData; TodaySlots normally carries exactly six cells with
+      BadgeKey values accepted by "status_badge" and CapacitySummary is the
+      preformatted capacity line.
+
+  Post-conditions:
+    - Emits section.panel labelled "Today's 6 Slots" with the capacity
+      summary in tabular numerals and a six-cell slot grid, each cell showing
+      its slot number, per-upload unit cost, status badge, status label,
+      owning channel slug, topic title, PT dispatch time and DRR summary.
+*/}}
+{{define "queue_slots_tier" -}}
+<section class="panel" aria-label="Today's 6 Slots">
+  <header class="panel__header">
+    <h2 class="panel__title">Today's 6 Slots</h2>
+    <span class="telemetry-pill tnum">{{.SlotsOpenCount}} slots open</span>
+  </header>
+
+  <p class="tnum">{{.CapacitySummary}}</p>
+
+  <div class="grid-slots">
+    {{- range .TodaySlots }}
+    <article class="slot-card" data-slot-index="{{.Index}}"{{if .WorkflowID}} data-wf-id="{{.WorkflowID}}"{{end}}>
+      <header class="card__header">
+        <h3 class="card__title">Slot {{.Index}}</h3>
+        <span class="telemetry-pill tnum">{{.DispatchTimePT}}</span>
+      </header>
+      <div class="queue-card__meta">
+        {{- template "status_badge" .BadgeKey }}
+        <span>{{.Status}}</span>
+        <span class="telemetry-pill tnum">{{if $.Quota.UploadCostFormatted }}{{ $.Quota.UploadCostFormatted }}{{ else }}1,650{{ end }} u</span>
+      </div>
+      {{- if .ChannelSlug }}
+      <div class="queue-card__meta">
+        <span class="telemetry-pill">{{.ChannelSlug}}</span>
+      </div>
+      <p class="queue-card__title truncate-2">{{.TopicTitle}}</p>
+      <p class="queue-card__meta tnum">{{.DRRSummary}}</p>
+      {{- else }}
+      <p class="queue-card__meta">Open -- reserved for the dispatcher at the next PT window.</p>
+      {{- end }}
+    </article>
+    {{- else }}
+    <article class="slot-card" data-slot-index="1">
+      <header class="card__header"><h3 class="card__title">Slot 1</h3></header>
+      <div class="queue-card__meta">{{template "status_badge" "quota"}}<span>OPEN</span><span class="telemetry-pill tnum">1,650 u</span></div>
+    </article>
+    <article class="slot-card" data-slot-index="2">
+      <header class="card__header"><h3 class="card__title">Slot 2</h3></header>
+      <div class="queue-card__meta">{{template "status_badge" "quota"}}<span>OPEN</span><span class="telemetry-pill tnum">1,650 u</span></div>
+    </article>
+    <article class="slot-card" data-slot-index="3">
+      <header class="card__header"><h3 class="card__title">Slot 3</h3></header>
+      <div class="queue-card__meta">{{template "status_badge" "quota"}}<span>OPEN</span><span class="telemetry-pill tnum">1,650 u</span></div>
+    </article>
+    <article class="slot-card" data-slot-index="4">
+      <header class="card__header"><h3 class="card__title">Slot 4</h3></header>
+      <div class="queue-card__meta">{{template "status_badge" "quota"}}<span>OPEN</span><span class="telemetry-pill tnum">1,650 u</span></div>
+    </article>
+    <article class="slot-card" data-slot-index="5">
+      <header class="card__header"><h3 class="card__title">Slot 5</h3></header>
+      <div class="queue-card__meta">{{template "status_badge" "quota"}}<span>OPEN</span><span class="telemetry-pill tnum">1,650 u</span></div>
+    </article>
+    <article class="slot-card" data-slot-index="6">
+      <header class="card__header"><h3 class="card__title">Slot 6</h3></header>
+      <div class="queue-card__meta">{{template "status_badge" "quota"}}<span>OPEN</span><span class="telemetry-pill tnum">1,650 u</span></div>
+    </article>
+    {{- end }}
+  </div>
+</section>
+{{- end}}
+
+{{/*
+  Tier 2B: QUOTA_DEFERRED Backlog.
+
+  Pre-conditions:
+    - Data is QueuePageData; DeferredItems are already filtered and sorted and
+      every row carries ExpiryFrozen true with the fixed "EXPIRY FROZEN"
+      label, so no countdown value is reachable here.
+
+  Post-conditions:
+    - Emits section.panel labelled "QUOTA_DEFERRED Backlog" with one focusable
+      queue card per deferred row showing the quota triad, the frozen expiry
+      label, the next eligible PT label, the projected tomorrow slot badge
+      when ranked, the priority rank and the provenance class.
+    - Each row owns Move Up and Move Down forms posting delta -10 and delta 10
+      with their Shift+K and Shift+J keycaps, and a Manual Studio Export
+      dialog carrying the final MP4 and thumbnail download links with the
+      formatted size, read-only copy title and description including the
+      Shorts hashtag, and the manual upload confirmation form.
+*/}}
+{{define "queue_deferred_tier" -}}
+<section class="panel" aria-label="QUOTA_DEFERRED Backlog">
+  <header class="panel__header">
+    <h2 class="panel__title">QUOTA_DEFERRED Backlog</h2>
+    <span class="telemetry-pill tnum">{{len .DeferredItems}} deferred</span>
+  </header>
+
+  {{- range .DeferredItems }}
+  <article class="queue-card" data-wf-id="{{.WorkflowID}}" data-deferred="true" tabindex="0">
+    <span class="queue-card__thumb" aria-hidden="true"></span>
+    <div class="queue-card__body min-w-0">
+      <p class="queue-card__title truncate-2">{{.TopicTitle}}</p>
+      <div class="queue-card__meta">
+        <span class="telemetry-pill">{{.ChannelSlug}}</span>
+        {{- template "status_badge" "quota" }}
+        <span class="telemetry-pill">{{.ExpiryStatusLabel}}</span>
+        <span class="tnum">Next eligible: {{.NextEligiblePT}}</span>
+        {{- if .ProjectedSlotLabel }}
+        <span class="telemetry-pill tnum">{{.ProjectedSlotLabel}}</span>
+        {{- end }}
+        <span class="tnum">Rank {{.PriorityRank}}</span>
+        {{- if .IsDegradedProvenance }}
+        <span title="Degraded render pipeline">{{template "status_badge" "degraded"}} {{.RenderProvenance}}</span>
+        {{- else }}
+        <span>{{.RenderProvenance}}</span>
+        {{- end }}
+      </div>
+      <div class="queue-card__meta">
+        <form method="post" action="/api/runs/{{.WorkflowID}}/priority" hx-post="/api/runs/{{.WorkflowID}}/priority" hx-target="#queue-workspace" hx-swap="outerHTML">
+          <input type="hidden" name="delta" value="-10">
+          <button type="submit" class="btn btn--secondary">Move Up <kbd class="kbd">Shift</kbd> + <kbd class="kbd">K</kbd></button>
+        </form>
+        <form method="post" action="/api/runs/{{.WorkflowID}}/priority" hx-post="/api/runs/{{.WorkflowID}}/priority" hx-target="#queue-workspace" hx-swap="outerHTML">
+          <input type="hidden" name="delta" value="10">
+          <button type="submit" class="btn btn--secondary">Move Down <kbd class="kbd">Shift</kbd> + <kbd class="kbd">J</kbd></button>
+        </form>
+        <button type="button" class="btn btn--secondary" data-dialog-target="manual-export-{{.WorkflowID}}" aria-haspopup="dialog" aria-controls="manual-export-{{.WorkflowID}}">Manual Studio Export</button>
+      </div>
+    </div>
+  </article>
+
+  <dialog id="manual-export-{{.WorkflowID}}" class="modal-dialog" aria-labelledby="manual-export-title-{{.WorkflowID}}">
+    <div class="modal-dialog__header">
+      <h3 id="manual-export-title-{{.WorkflowID}}" class="modal-dialog__title">Manual Studio Export</h3>
+      <form method="dialog">
+        <button type="submit" class="btn btn--ghost" aria-label="Close manual export dialog">Esc</button>
+      </form>
+    </div>
+    <div class="modal-dialog__body">
+      <p class="queue-card__meta">
+        <a class="btn btn--secondary" href="/api/runs/{{.WorkflowID}}/media/final_v1.mp4?download=1">Download Final MP4</a>
+        <span class="telemetry-pill tnum">{{.FinalSizeFormatted}}</span>
+      </p>
+      <p class="queue-card__meta">
+        <a class="btn btn--secondary" href="/api/runs/{{.WorkflowID}}/media/thumbnail_v1.png?download=1">Download Thumbnail</a>
+      </p>
+      <div class="min-w-0">
+        <label class="sr-only" for="manual-copy-title-{{.WorkflowID}}">Copy-ready YouTube title</label>
+        <input class="input" id="manual-copy-title-{{.WorkflowID}}" type="text" readonly value="{{.TopicTitle}}">
+      </div>
+      <div class="min-w-0">
+        <label class="sr-only" for="manual-copy-description-{{.WorkflowID}}">Copy-ready YouTube description</label>
+        <textarea class="textarea" id="manual-copy-description-{{.WorkflowID}}" readonly>{{.TopicTitle}} #Shorts</textarea>
+      </div>
+      <form class="min-w-0" method="post" action="/api/runs/{{.WorkflowID}}/mark-manual-upload">
+        <label class="sr-only" for="manual-video-id-{{.WorkflowID}}">YouTube video ID</label>
+        <input class="input" id="manual-video-id-{{.WorkflowID}}" name="video_id" type="text" autocomplete="off" placeholder="YouTube video ID">
+        <button type="submit" class="btn btn--primary">Mark Manually Uploaded</button>
+      </form>
+    </div>
+    <footer class="modal-dialog__footer">
+      <form method="dialog">
+        <button type="submit" class="btn btn--secondary">Close</button>
+      </form>
+    </footer>
+  </dialog>
+  {{- else }}
+  <p class="queue-card__meta">No Shorts are waiting on the daily PT quota window.</p>
+  {{- end }}
+</section>
+{{- end}}

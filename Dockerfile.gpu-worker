@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1
+# Dockerfile.gpu-worker
+#
+# Multi-stage build for the gpu-worker service binary.
+#
+# Pre-conditions:
+#   - Build context is the Go module root and contains go.mod, go.sum, cmd/, internal/.
+#   - cmd/gpu-worker is the single main package for this service.
+#   - The Go module declares go 1.27 or lower so it builds under golang:1.27.
+#   - BuildKit (docker/dockerfile:1 frontend) is available for --chmod and
+#     --platform=$BUILDPLATFORM support.
+#
+# Post-conditions:
+#   - Image contains exactly one artifact, /usr/local/bin/gpu-worker, mode 0755,
+#     statically linked (CGO_ENABLED=0) for ${TARGETOS}/${TARGETARCH}.
+#   - Image has no shell, no package manager and no build toolchain, so the only
+#     runnable entrypoint is the service binary.
+#   - The process runs as UID/GID 10001:10001 (nonroot) from /app and listens on
+#     HEALTH_PORT (default 8081).
+
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH=arm64
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd ./cmd
+COPY internal ./internal
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/gpu-worker ./cmd/gpu-worker
+
+FROM gcr.io/distroless/static:nonroot
+
+WORKDIR /app
+
+COPY --from=builder --chmod=0755 /out/gpu-worker /usr/local/bin/gpu-worker
+
+ENV HEALTH_PORT=8081
+
+USER 10001:10001
+
+EXPOSE 8081
+
+ENTRYPOINT ["/usr/local/bin/gpu-worker"]

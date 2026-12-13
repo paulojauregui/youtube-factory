@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: youtube-factory-config
+  namespace: youtube-factory
+  labels:
+    app.kubernetes.io/name: youtube-factory
+data:
+  TEMPORAL_HOST: "temporal-frontend.temporal-system.svc.cluster.local:7233"
+  TEMPORAL_NAMESPACE: "default"
+  TEMPORAL_TASK_QUEUE_CPU: "yt-cpu-queue"
+  TEMPORAL_TASK_QUEUE_GPU: "yt-gpu-queue"
+  S3_ENDPOINT: "http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333"
+  S3_BUCKET: "youtube-factory"
+  VLLM_URL: "http://vllm-dgx.ai-infra.svc.cluster.local:8000"
+  VLLM_MODEL: "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+  QUOTA_TIMEZONE: "America/Los_Angeles"
+  GPU_WINDOW_START_PT: "00:30"
+  GPU_WINDOW_CUTOFF_PT: "05:30"
+  GPU_WINDOW_HARD_END_PT: "05:45"
+  GPU_WINDOW_MAX_SHORTS: "6"
+  DASHBOARD_BASE_URL: "https://shorts.paulojauregui.com"
+  DASHBOARD_PORT: "8080"

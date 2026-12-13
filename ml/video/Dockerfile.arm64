@@ -1,0 +1,62 @@
+# Milestone M17: Python ML stage image for the headless YouTube Shorts Factory
+# Wan2.2 per-scene image-to-video (I2V) stage.
+#
+# Build context is the repository root (.) with -f ml/video/Dockerfile.arm64, so
+# every COPY path below is repo-root relative. The base image already provides
+# the aarch64 cu130 torch wheel: runtime packages are installed with explicit
+# version ranges and --no-deps where a dependency would otherwise pull (and thus
+# overwrite) that wheel, and the project itself is installed with --no-deps for
+# the same reason.
+FROM ghcr.io/paulojauregui/youtube-factory-ml-base:cuda13.0-arm64
+
+USER root
+
+ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# System ffmpeg is used for rawvideo -> libx264 MP4 encoding of rendered frames.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY ml/video/pyproject.toml ml/video/poetry.lock ./
+COPY ml/video/src ./src
+
+# Runtime dependencies. Two guards keep the base image's cu130 torch wheel
+# intact:
+#   1. The installed torch version is snapshotted into a pip constraints file,
+#      so no pip invocation in this image can add, upgrade, or downgrade torch.
+#   2. diffusers, accelerate (both declare a torch requirement) and the local
+#      project are installed with --no-deps; their torch-free transitive
+#      dependencies (huggingface-hub, tokenizers, filelock, regex, requests,
+#      pyyaml, numpy, packaging, psutil, ...) are resolved normally via
+#      transformers and the explicit packages below.
+RUN pip freeze | grep -iE '^torch==' > /constraints.txt && \
+    test -s /constraints.txt && \
+    pip install --no-cache-dir -c /constraints.txt \
+      "pydantic>=2.10,<3.0" \
+      "boto3>=1.36,<2.0" \
+      "numpy>=2.1,<3.0" \
+      "pillow>=11.0,<12.0" && \
+    pip install --no-cache-dir -c /constraints.txt \
+      "transformers>=4.48.0,<5.0.0" \
+      "safetensors>=0.5.0,<1.0.0" \
+      "einops>=0.8.0,<1.0.0" \
+      "ftfy>=6.2.0,<7.0.0" \
+      "imageio>=2.36.0,<3.0.0" \
+      "imageio-ffmpeg>=0.5.1,<1.0.0" \
+      "packaging>=24.0" \
+      "psutil>=6.0" && \
+    pip install --no-cache-dir -c /constraints.txt --no-deps \
+      "diffusers>=0.32.0,<1.0.0" \
+      "accelerate>=1.2.0,<2.0.0" && \
+    pip install --no-cache-dir --no-deps . && \
+    python3 -c "import torch, diffusers, transformers, accelerate; print('torch:', torch.__version__)" && \
+    chown -R 10001:10001 /app
+
+ENV HF_HOME=/models HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
+USER 10001:10001
+
+ENTRYPOINT ["python3", "-m", "yt_video.animator"]
