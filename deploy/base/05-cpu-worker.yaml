@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: youtube-factory-cpu-worker
+  namespace: youtube-factory
+  labels:
+    app.kubernetes.io/name: youtube-factory
+    app.kubernetes.io/component: cpu-worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: youtube-factory
+      app.kubernetes.io/component: cpu-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: youtube-factory
+        app.kubernetes.io/component: cpu-worker
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cpu-worker
+          image: ghcr.io/paulojauregui/youtube-factory-cpu:latest
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          envFrom:
+            - configMapRef:
+                name: youtube-factory-config
+            - secretRef:
+                name: youtube-factory-secrets
+          env:
+            - name: HEALTH_PORT
+              value: "8081"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: youtube-factory-db-credentials
+                  key: username
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: youtube-factory-db-credentials
+                  key: password
+            - name: DB_HOST
+              value: "youtube-factory-db-rw"
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_NAME
+              value: "youtube_factory"
+            - name: DATABASE_URL
+              value: "postgresql://$(DB_USER):$(DB_PASSWORD)@$(DB_HOST):$(DB_PORT)/$(DB_NAME)?sslmode=prefer"
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 4000m
+              memory: 4Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi

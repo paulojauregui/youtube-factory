@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1
+# ml/base/Dockerfile.arm64
+#
+# Purpose:
+#   Shared linux/arm64 base image for the ml/{tts,image,video,aligner} stages.
+#   Ships the CUDA 13.0 runtime, a pip-installable CPython 3.12, the PyTorch
+#   cu130 aarch64 wheels and the ML runtime packages used by every stage.
+#
+# Build:
+#   docker build --check --platform linux/arm64 -f ml/base/Dockerfile.arm64 ml/base
+#
+# Pre-conditions:
+#   - Build host can build linux/arm64 (native ARM or buildx + QEMU binfmt).
+#   - Network access to nvcr.io, the Ubuntu 24.04 archives and
+#     download.pytorch.org during the build.
+#   - Build context is ml/base; no files are COPY'd, so the context may be empty.
+#
+# Post-conditions:
+#   - `python3` resolves to python3.12 and every EXTERNALLY-MANAGED marker is
+#     gone, so downstream stages can run `pip install` without PEP 668 errors.
+#   - torch, torchvision, torchaudio (cu130, aarch64) plus boto3, pydantic and
+#     numpy are importable by the system interpreter.
+#   - /models and /app exist as directories owned by 10001:10001 with mode 0755.
+#   - The final image runs as UID/GID 10001:10001 with WORKDIR /app and offline
+#     Hugging Face settings (HF_HOME=/models, HF_HUB_OFFLINE=1); weights are
+#     expected to be mounted into /models at container start.
+
+FROM nvcr.io/nvidia/cuda:13.0.0-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1
+
+# Python 3.12 + the runtime tools the ML stages shell out to (curl for model
+# fetches, git for HF revisions, libsndfile1/ffmpeg for audio decode).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.12 \
+        python3-pip \
+        python3-venv \
+        ca-certificates \
+        curl \
+        git \
+        libsndfile1 \
+        ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
+    && ln -sf /usr/bin/python3.12 /usr/local/bin/python3 \
+    && rm -f /usr/lib/python3.*/EXTERNALLY-MANAGED
+
+# PyTorch comes from the cu130 index; the shared deps are constrained so the
+# sibling ml/* stages cannot silently drift to an incompatible major version.
+RUN python3 -m pip install --no-cache-dir --upgrade pip \
+    && python3 -m pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cu130 \
+        torch torchvision torchaudio \
+    && python3 -m pip install --no-cache-dir \
+        "boto3>=1.36,<2.0" \
+        "pydantic>=2.10,<3.0" \
+        "numpy>=2.1,<3.0"
+
+# Fixed UID/GID so host-mounted volumes under /models stay writable.
+RUN groupadd -g 10001 appuser \
+    && useradd -r -u 10001 -g 10001 -d /app -s /usr/sbin/nologin appuser \
+    && install -d -o 10001 -g 10001 -m 0755 /models /app
+
+ENV HF_HOME=/models HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app
+
+USER 10001:10001
