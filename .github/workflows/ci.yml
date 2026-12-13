@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       go: ${{ steps.filter.outputs.go }}
+      ml_base: ${{ steps.filter.outputs.ml_base }}
       tts: ${{ steps.filter.outputs.tts }}
       image: ${{ steps.filter.outputs.image }}
       video: ${{ steps.filter.outputs.video }}
@@ -34,6 +35,8 @@ jobs:
               - 'Dockerfile.cpu-worker'
               - 'Dockerfile.gpu-worker'
               - 'Dockerfile.dashboard'
+            ml_base:
+              - 'ml/base/**'
             tts:
               - 'ml/tts/**'
             image:
@@ -141,10 +144,47 @@ jobs:
             ${{ matrix.image }}:latest
             ${{ matrix.image }}:${{ github.sha }}
 
+  build-ml-base:
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ml_base == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reclaim runner disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push youtube-factory-ml-base
+        if: hashFiles('ml/base/Dockerfile.arm64') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: ml/base
+          file: ml/base/Dockerfile.arm64
+          platforms: linux/arm64
+          push: true
+          cache-from: type=registry,ref=ghcr.io/paulojauregui/youtube-factory-ml-base:buildcache
+          cache-to: type=registry,ref=ghcr.io/paulojauregui/youtube-factory-ml-base:buildcache,mode=max
+          tags: |
+            ghcr.io/paulojauregui/youtube-factory-ml-base:cuda13.0-arm64
+            ghcr.io/paulojauregui/youtube-factory-ml-base:${{ github.sha }}
+
   build-ml-images:
-    needs: [changes, python-test]
+    needs: [changes, python-test, build-ml-base]
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' && (
+      always() && !cancelled() &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      (needs.python-test.result == 'success' || needs.python-test.result == 'skipped') &&
+      (needs.build-ml-base.result == 'success' || needs.build-ml-base.result == 'skipped') && (
+        needs.changes.outputs.ml_base == 'true' ||
         needs.changes.outputs.tts == 'true' ||
         needs.changes.outputs.image == 'true' ||
         needs.changes.outputs.video == 'true' ||
