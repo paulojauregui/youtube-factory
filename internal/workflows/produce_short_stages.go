@@ -1,0 +1,377 @@
+package workflows
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/paulojauregui/youtube-factory/internal/db"
+	"github.com/paulojauregui/youtube-factory/internal/notify"
+	"github.com/paulojauregui/youtube-factory/internal/script"
+)
+
+// sceneSpec returns the script scene matching the given scene number.
+//
+// Pre-conditions: r.script may hold zero or more scenes.
+// Post-conditions: the matching scene and true are returned, or the zero value and
+// false when no scene carries the requested number.
+func (r *shortRunner) sceneSpec(sceneNum int) (script.Scene, bool) {
+	for _, sc := range r.script.Scenes {
+		if sc.SceneNumber == sceneNum {
+			return sc, true
+		}
+	}
+	return script.Scene{}, false
+}
+
+// completeRejection records a rejection decision and moves the run to rejected.
+//
+// Pre-conditions: sig is a decoded reject signal; r.wfID and r.gateVersion are set.
+// Post-conditions: r.expiresAt and r.quotaDeferredUntil are nil and the run state
+// is persisted as rejected with the recorded decision.
+func (r *shortRunner) completeRejection(ctx workflow.Context, gate notify.Gate, sig RejectShortSignalPayload) error {
+	r.expiresAt = nil
+	r.quotaDeferredUntil = nil
+
+	resolvedGate := gate
+	if sig.Gate != "" {
+		resolvedGate = sig.Gate
+	}
+
+	dec := db.ReviewDecision{WorkflowID: r.wfID, Gate: string(resolvedGate), GateVersion: r.gateVersion,
+		Reviewer: sig.Reviewer, Decision: notify.DecisionRejected, Notes: sig.Notes, DecidedAt: workflow.Now(ctx)}
+	if sig.ReasonCode.Valid() {
+		rc := sig.ReasonCode
+		dec.ReasonCode = &rc
+	}
+	return r.syncState(ctx, db.RunStateRejected, false, nil, &dec)
+}
+
+// completeManualUpload records a manual upload decision and moves the run to the
+// manually published state.
+//
+// Pre-conditions: sig carries a reviewer supplied video id.
+// Post-conditions: r.ytVideoID holds the trimmed id, timers are cleared and the run
+// state is persisted as manually published with the recorded decision.
+func (r *shortRunner) completeManualUpload(ctx workflow.Context, sig MarkManuallyUploadedSignalPayload) error {
+	r.expiresAt = nil
+	r.quotaDeferredUntil = nil
+	r.ytVideoID = strings.TrimSpace(sig.VideoID)
+
+	dec := db.ReviewDecision{WorkflowID: r.wfID, Gate: string(notify.GateFinal), GateVersion: r.gateVersion,
+		Reviewer: sig.Reviewer, Decision: "MANUAL_UPLOAD", Notes: sig.Notes, DecidedAt: workflow.Now(ctx)}
+	return r.syncState(ctx, db.RunStatePublishedManual, false, nil, &dec)
+}
+
+// runDiscoveryAndScript discovers the topic when needed, generates the script and
+// fetches fallback b-roll plus the background music track.
+//
+// Pre-conditions: r.in is fully populated and r.scenes is initialised.
+// Post-conditions: r.topic, r.script, r.scriptKey and r.bgmKey are set and each
+// scene carries its initial artifact state with stock candidate keys.
+func (r *shortRunner) runDiscoveryAndScript(ctx workflow.Context) error {
+	if r.in.Topic == nil {
+		if err := r.syncState(ctx, db.RunStateDiscovering, true, nil, nil); err != nil {
+			return err
+		}
+		var discOut DiscoverTopicOutput
+		discIn := DiscoverTopicInput{ChannelID: r.in.ChannelID, Niche: r.in.Channel.Niche, Limit: DefaultDiscoveryLimit}
+		if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 60*time.Second, 0, 3), cpuActs.DiscoverTopicActivity, discIn).Get(ctx, &discOut); err != nil {
+			return err
+		}
+		r.topic = discOut.Topic
+		if err := r.syncState(ctx, db.RunStateScripting, false, nil, nil); err != nil {
+			return err
+		}
+	} else {
+		if err := r.syncState(ctx, db.RunStateScripting, true, nil, nil); err != nil {
+			return err
+		}
+	}
+
+	bt := r.in.Channel.BrandTokens
+	var scriptOut GenerateScriptOutput
+	scriptIn := GenerateScriptInput{WorkflowID: r.wfID, TopicTitle: r.topic.Title, TopicSummary: r.topic.Summary,
+		Niche: r.in.Channel.Niche, BrandTokens: &bt, Version: 1}
+	if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 90*time.Second, 0, 3), cpuActs.GenerateScriptActivity, scriptIn).Get(ctx, &scriptOut); err != nil {
+		return err
+	}
+	r.script = scriptOut.Script
+	r.scriptKey = scriptOut.ScriptS3Key
+	for _, sc := range r.script.Scenes {
+		r.scenes[sc.SceneNumber] = SceneArtifactState{SceneNumber: sc.SceneNumber}
+	}
+
+	var brollOut FetchFallbackBRollOutput
+	brollIn := FetchFallbackBRollInput{WorkflowID: r.wfID, Channel: r.in.Channel, Script: r.script, CandidatesPerScene: DefaultStockCandidatesPerScene}
+	if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 180*time.Second, 0, 3), cpuActs.FetchFallbackBRollActivity, brollIn).Get(ctx, &brollOut); err != nil {
+		return err
+	}
+	r.bgmKey = brollOut.BGMS3Key
+	for _, n := range r.orderedSceneNumbers() {
+		st := r.scenes[n]
+		if keys := brollOut.SceneStockKeys[n]; len(keys) > 0 {
+			st.StockCandidateKeys = append([]string(nil), keys...)
+		}
+		r.scenes[n] = st
+	}
+	return nil
+}
+
+// runPreProd synthesizes the narration, aligns subtitles with word timings and
+// renders every scene keyframe plus the shared thumbnail.
+//
+// Pre-conditions: runDiscoveryAndScript completed so r.script and r.scriptKey are set.
+// Post-conditions: r.narrationKey, r.sentenceTimingsKey, r.wordTimingsKey,
+// r.subtitlesKey and r.thumbnailKey are set, every scene stores version 1 keyframes,
+// or an application error is returned.
+func (r *shortRunner) runPreProd(ctx workflow.Context) error {
+	if err := r.syncState(ctx, db.RunStatePreProd, false, nil, nil); err != nil {
+		return err
+	}
+
+	var narrOut SynthesizeNarrationOutput
+	narrIn := SynthesizeNarrationInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, ScriptS3Key: r.scriptKey,
+		VoicePreset: r.in.Channel.VoicePreset, BrandTokens: r.in.Channel.BrandTokens}
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 180*time.Second, 30*time.Second, 2,
+		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.SynthesizeNarrationActivity, narrIn).Get(ctx, &narrOut); err != nil {
+		return err
+	}
+	r.narrationKey = narrOut.NarrationS3Key
+	r.sentenceTimingsKey = narrOut.SentenceTimingsS3Key
+
+	var subOut AlignSubtitlesOutput
+	subIn := AlignSubtitlesInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, AudioS3Key: r.narrationKey,
+		ScriptS3Key: r.scriptKey, SentenceTimingsS3Key: r.sentenceTimingsKey, BrandTokens: r.in.Channel.BrandTokens}
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 120*time.Second, 0, 2,
+		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.AlignSubtitlesActivity, subIn).Get(ctx, &subOut); err != nil {
+		return err
+	}
+	r.wordTimingsKey = subOut.WordTimingsS3Key
+	r.subtitlesKey = subOut.SubtitlesS3Key
+	r.subtitlesVersion = 1
+
+	sceneNums := r.orderedSceneNumbers()
+	sceneVers := make(map[int]int, len(sceneNums))
+	for _, n := range sceneNums {
+		sceneVers[n] = 1
+	}
+
+	var kfOut GenerateKeyframesOutput
+	kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: 1, ScriptS3Key: r.scriptKey, SceneVersions: sceneVers,
+		SceneNumbers: sceneNums, ThumbnailVersion: 1, RenderThumbnail: true, BrandTokens: r.in.Channel.BrandTokens}
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 300*time.Second, 30*time.Second, 2,
+		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
+		return err
+	}
+	for _, n := range sceneNums {
+		st := r.scenes[n]
+		st.KeyframeVersion = 1
+		st.KeyframeS3Key = kfOut.KeyframeS3Keys[n]
+		r.scenes[n] = st
+	}
+	r.thumbnailKey = kfOut.ThumbnailS3Key
+	return nil
+}
+
+// regenerateKeyframes renders a single scene keyframe at the next version.
+//
+// Pre-conditions: sceneNum exists in r.scenes; promptOverride may be empty.
+// Post-conditions: the scene stores an incremented keyframe version and the newly
+// returned keyframe key; the shared thumbnail is not re-rendered.
+func (r *shortRunner) regenerateKeyframes(ctx workflow.Context, sceneNum int, promptOverride string) error {
+	_ = promptOverride
+	st, ok := r.scenes[sceneNum]
+	if !ok {
+		return temporal.NewNonRetryableApplicationError(fmt.Sprintf("unknown scene %d", sceneNum), ErrTypeInvalidInput, ErrInvalidInput)
+	}
+	st.KeyframeVersion++
+
+	var kfOut GenerateKeyframesOutput
+	kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: st.KeyframeVersion, ScriptS3Key: r.scriptKey,
+		SceneVersions: map[int]int{sceneNum: st.KeyframeVersion}, SceneNumbers: []int{sceneNum},
+		ThumbnailVersion: st.KeyframeVersion, RenderThumbnail: false, BrandTokens: r.in.Channel.BrandTokens}
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 300*time.Second, 30*time.Second, 2,
+		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
+		return err
+	}
+	st.KeyframeS3Key = kfOut.KeyframeS3Keys[sceneNum]
+	r.scenes[sceneNum] = st
+	return nil
+}
+
+// awaitVideoWindow blocks until the batch dispatch signal releases the run or a
+// reviewer rejects the short.
+//
+// Pre-conditions: ctx is a top level workflow context.
+// Post-conditions: the run state is persisted as ready for video window; the returned
+// flag reports a rejection and the error carries the rejection bookkeeping result.
+func (r *shortRunner) awaitVideoWindow(ctx workflow.Context) (bool, error) {
+	if err := r.syncState(ctx, db.RunStateReadyForVideoWindow, false, nil, nil); err != nil {
+		return false, err
+	}
+
+	winCh := workflow.GetSignalChannel(ctx, SignalReadyForVideoWindow)
+	rejCh := workflow.GetSignalChannel(ctx, SignalRejectShort)
+
+	var (
+		rejected bool
+		rejErr   error
+	)
+	sel := workflow.NewSelector(ctx)
+	sel.AddReceive(winCh, func(c workflow.ReceiveChannel, _ bool) {
+		var sig ReadyForVideoWindowSignalPayload
+		c.Receive(ctx, &sig)
+	})
+	sel.AddReceive(rejCh, func(c workflow.ReceiveChannel, _ bool) {
+		var sig RejectShortSignalPayload
+		c.Receive(ctx, &sig)
+		rejected = true
+		rejErr = r.completeRejection(ctx, notify.GateScript, sig)
+	})
+	sel.Select(ctx)
+	return rejected, rejErr
+}
+
+// renderSceneWithOOMFallback renders one scene clip, downgrading the model tier once
+// after a GPU out of memory failure and finally to stock b-roll.
+//
+// Pre-conditions: sceneNum exists in r.scenes and carries a keyframe key.
+// Post-conditions: the scene stores the rendered clip key, version, source tier and
+// hash; an unrecoverable tier chain returns an error unless a stock key exists.
+func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum int, forceRegen bool, promptOverride string) error {
+	st, ok := r.scenes[sceneNum]
+	if !ok {
+		return temporal.NewNonRetryableApplicationError(fmt.Sprintf("unknown scene %d", sceneNum), ErrTypeInvalidInput, ErrInvalidInput)
+	}
+	sc, _ := r.sceneSpec(sceneNum)
+
+	prompt := strings.TrimSpace(promptOverride)
+	if prompt == "" {
+		prompt = sc.VisualPrompt
+	}
+	clipVer := st.ClipVersion
+	if clipVer <= 0 {
+		clipVer = 1
+	}
+
+	tryTier := func(tier VideoModelTier, attempt int) (RenderSceneVideoOutput, error) {
+		var out RenderSceneVideoOutput
+		in := RenderSceneVideoInput{WorkflowID: r.wfID, Attempt: attempt, SceneNumber: sceneNum, ClipVersion: clipVer,
+			KeyframeS3Key: st.KeyframeS3Key, Prompt: prompt, ModelTier: tier, DurationSec: sc.DurationSec,
+			ForceRegenerate: forceRegen, BrandTokens: r.in.Channel.BrandTokens}
+		err := workflow.ExecuteActivity(r.gpuCtx(ctx, 15*time.Minute, 90*time.Second, 2,
+			ErrTypeGPUOOM, ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.RenderSceneVideoActivity, in).Get(ctx, &out)
+		return out, err
+	}
+
+	out, err := tryTier(VideoModelTierA14B, 1)
+	if err == nil {
+		tier := out.ModelTier
+		if tier == "" {
+			tier = VideoModelTierA14B
+		}
+		st.ClipVersion = clipVer
+		st.ClipS3Key = out.ClipS3Key
+		st.SourceTier = tier
+		st.SHA256 = out.SHA256
+		r.scenes[sceneNum] = st
+		return nil
+	}
+	if !isAppErrType(err, ErrTypeGPUOOM) {
+		return err
+	}
+	r.appendDegraded(fmt.Sprintf("scene %d a14b oom -> downgraded to 5b", sceneNum))
+
+	out, err = tryTier(VideoModelTier5B, 2)
+	if err == nil {
+		tier := out.ModelTier
+		if tier == "" {
+			tier = VideoModelTier5B
+		}
+		st.ClipVersion = clipVer
+		st.ClipS3Key = out.ClipS3Key
+		st.SourceTier = tier
+		st.SHA256 = out.SHA256
+		r.scenes[sceneNum] = st
+		return nil
+	}
+	if !isAppErrType(err, ErrTypeGPUOOM) {
+		return err
+	}
+	r.appendDegraded(fmt.Sprintf("scene %d 5b oom -> downgraded to stock_fallback", sceneNum))
+	if len(st.StockCandidateKeys) == 0 {
+		return err
+	}
+	st.ClipVersion = clipVer
+	st.ClipS3Key = st.StockCandidateKeys[0]
+	st.SourceTier = VideoModelTierStock
+	st.SHA256 = ""
+	r.scenes[sceneNum] = st
+	return nil
+}
+
+// runInitialVideoWindow waits for the dispatch signal then renders every scene clip.
+//
+// Pre-conditions: pre production completed so every scene carries a keyframe key.
+// Post-conditions: pendingGPUScenes is cleared; on acceptance every scene stores its
+// clip and provenance is recomputed, on rejection no scene is rendered.
+func (r *shortRunner) runInitialVideoWindow(ctx workflow.Context) (bool, error) {
+	sceneNums := r.orderedSceneNumbers()
+	r.pendingGPUScenes = append([]int(nil), sceneNums...)
+
+	rejected, err := r.awaitVideoWindow(ctx)
+	if err != nil || rejected {
+		r.pendingGPUScenes = nil
+		return rejected, err
+	}
+
+	if err := r.syncState(ctx, db.RunStateRenderingVideo, false, nil, nil); err != nil {
+		return false, err
+	}
+	for _, n := range sceneNums {
+		if err := r.renderSceneWithOOMFallback(ctx, n, false, ""); err != nil {
+			return false, err
+		}
+	}
+	r.pendingGPUScenes = nil
+	r.recomputeProvenance()
+	return false, nil
+}
+
+// runComposite assembles the final short from the scene clips, narration, subtitles
+// and background music.
+//
+// Pre-conditions: every scene carries a clip key and the media keys are populated.
+// Post-conditions: r.finalKey, r.contactSheetKey and r.finalVersion are set.
+func (r *shortRunner) runComposite(ctx workflow.Context) error {
+	if err := r.syncState(ctx, db.RunStateCompositing, false, nil, nil); err != nil {
+		return err
+	}
+	ordered := r.orderedSceneNumbers()
+	clips := make([]string, 0, len(ordered))
+	keyframes := make([]string, 0, len(ordered))
+	for _, n := range ordered {
+		st := r.scenes[n]
+		clips = append(clips, st.ClipS3Key)
+		keyframes = append(keyframes, st.KeyframeS3Key)
+	}
+	r.finalVersion++
+
+	var compOut CompositeVideoOutput
+	compIn := CompositeVideoInput{WorkflowID: r.wfID, Channel: r.in.Channel, SceneClipS3Keys: clips,
+		KeyframeS3Keys: keyframes, NarrationS3Key: r.narrationKey, SubtitlesS3Key: r.subtitlesKey,
+		BGMS3Key: r.bgmKey, FinalVersion: r.finalVersion}
+	if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 300*time.Second, 0, 2,
+		ErrTypeSafeZoneViolation, ErrTypeInvalidInput), cpuActs.CompositeVideoActivity, compIn).Get(ctx, &compOut); err != nil {
+		return err
+	}
+	r.finalKey = compOut.FinalS3Key
+	if compOut.ContactSheetS3Key != "" {
+		r.contactSheetKey = compOut.ContactSheetS3Key
+	}
+	return nil
+}
