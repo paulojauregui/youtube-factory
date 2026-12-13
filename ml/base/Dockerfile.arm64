@@ -3,65 +3,64 @@
 #
 # Purpose:
 #   Shared linux/arm64 base image for the ml/{tts,image,video,aligner} stages.
-#   Ships the CUDA 13.0 runtime, a pip-installable CPython 3.12, the PyTorch
-#   cu130 aarch64 wheels and the ML runtime packages used by every stage.
-#
-# Build:
-#   docker build --check --platform linux/arm64 -f ml/base/Dockerfile.arm64 ml/base
+#   Ships the CUDA 13.0 runtime, an isolated PEP 668 virtual environment at
+#   /opt/venv on CPython 3.12, the PyTorch cu130 aarch64 wheel triad, and core
+#   runtime libraries shared by every ML stage.
 #
 # Pre-conditions:
-#   - Build host can build linux/arm64 (native ARM or buildx + QEMU binfmt).
-#   - Network access to nvcr.io, the Ubuntu 24.04 archives and
-#     download.pytorch.org during the build.
-#   - Build context is ml/base; no files are COPY'd, so the context may be empty.
+#   - Build host targets linux/arm64 with network access to nvcr.io, Ubuntu
+#     24.04 archives, download.pytorch.org, and pypi.org.
+#   - Build context is ml/base.
 #
 # Post-conditions:
-#   - `python3` resolves to python3.12 and every EXTERNALLY-MANAGED marker is
-#     gone, so downstream stages can run `pip install` without PEP 668 errors.
-#   - torch, torchvision, torchaudio (cu130, aarch64) plus boto3, pydantic and
-#     numpy are importable by the system interpreter.
-#   - /models and /app exist as directories owned by 10001:10001 with mode 0755.
-#   - The final image runs as UID/GID 10001:10001 with WORKDIR /app and offline
-#     Hugging Face settings (HF_HOME=/models, HF_HUB_OFFLINE=1); weights are
-#     expected to be mounted into /models at container start.
+#   - /opt/venv/bin leads PATH so python3 and pip resolve cleanly inside the
+#     isolated virtual environment without colliding with Debian dist-packages.
+#   - torch==2.11.0+cu130, torchvision==0.26.0+cu130, torchaudio==2.11.0+cu130
+#     plus boto3, pydantic, and numpy are installed and verified importable.
+#   - /models and /app exist owned by 10001:10001 (mode 0755), and final image
+#     runs as non-privileged USER 10001:10001 with HF_HUB_OFFLINE=1.
 
 FROM nvcr.io/nvidia/cuda:13.0.0-runtime-ubuntu24.04
 
-ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_BREAK_SYSTEM_PACKAGES=1
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}"
 
-# Python 3.12 + the runtime tools the ML stages shell out to (curl for model
-# fetches, git for HF revisions, libsndfile1/ffmpeg for audio decode).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3.12 \
-        python3-pip \
+        python3.12-venv \
         python3-venv \
         ca-certificates \
         curl \
         git \
         libsndfile1 \
         ffmpeg \
-    && rm -rf /var/lib/apt/lists/* \
-    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
-    && ln -sf /usr/bin/python3.12 /usr/local/bin/python3 \
-    && rm -f /usr/lib/python3.*/EXTERNALLY-MANAGED
+    && rm -rf /var/lib/apt/lists/*
 
-# PyTorch comes from the cu130 index; the shared deps are constrained so the
-# sibling ml/* stages cannot silently drift to an incompatible major version.
-RUN python3 -m pip install --no-cache-dir --upgrade pip \
-    && python3 -m pip install --no-cache-dir \
+RUN python3.12 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && /opt/venv/bin/pip install --no-cache-dir \
         --index-url https://download.pytorch.org/whl/cu130 \
-        torch torchvision torchaudio \
-    && python3 -m pip install --no-cache-dir \
+        --extra-index-url https://pypi.org/simple \
+        "torch==2.11.0+cu130" \
+        "torchvision==0.26.0+cu130" \
+        "torchaudio==2.11.0+cu130" \
+    && /opt/venv/bin/pip install --no-cache-dir \
         "boto3>=1.36,<2.0" \
         "pydantic>=2.10,<3.0" \
-        "numpy>=2.1,<3.0"
+        "numpy>=2.1,<3.0" \
+    && python3 -c "import torch, torchvision, torchaudio; assert '+cu130' in torch.__version__, torch.__version__; print('verified cu130 triad:', torch.__version__, torchvision.__version__, torchaudio.__version__)"
 
-# Fixed UID/GID so host-mounted volumes under /models stay writable.
 RUN groupadd -g 10001 appuser \
     && useradd -r -u 10001 -g 10001 -d /app -s /usr/sbin/nologin appuser \
     && install -d -o 10001 -g 10001 -m 0755 /models /app
 
-ENV HF_HOME=/models HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ENV HF_HOME=/models \
+    HF_HUB_OFFLINE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
 

@@ -4,10 +4,6 @@ on:
   schedule:
     - cron: '0 8 * * 0'
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'ml/base/**'
 
 permissions:
   contents: read
