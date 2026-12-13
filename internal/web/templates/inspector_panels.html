@@ -1,0 +1,264 @@
+{{/*
+  inspector_panels.html -- Human-in-the-loop inspector partials.
+
+  Templates defined here:
+    "inspector_panels"      -- dot: InspectorPanelsData (root pane)
+    "pre_video_gate_panel"  -- dot: InspectorPanelsData (script / final gates)
+    "scene_regen_drawer"    -- dot: InspectorPanelsData (zero-cost scope picker)
+    "word_sync_ass_tape"    -- dot: InspectorPanelsData (word-aligned ASS tape)
+    "signal_feedback_toast" -- dot: SignalActionResult (HTMX swap target)
+
+  Pre-conditions:
+    - The caller supplies a fully populated InspectorPanelsData value; every
+      endpoint string is either empty or a same-origin relative path already
+      signed/authorized by the handler that built the view.
+    - GateStage is one of "", "script", "final"; GateVersion is the monotonic
+      optimistic-concurrency token currently held by the workflow.
+    - IsReadOnly is true whenever the viewer may not emit signals; every
+      mutating control is then suppressed.
+    - Scenes, RegenScopes and ReasonCodes are pre-filtered server-side;
+      RegenScopes.Allowed already encodes entitlement and cost policy.
+    - ASSTape is either Available with aligned Cues, or unavailable with a
+      human-readable DegradedMessage (never both, never neither).
+    - WordTimingsJSON is valid JSON when Editable is true; it is opaque here.
+
+  Post-conditions:
+    - Markup is class-driven only: every visual affordance comes from
+      components.css / tokens.css. No colors, inline styles, scripts,
+      remote URLs or namespaces are emitted.
+    - All mutating controls are POST forms that also declare hx-post so the
+      swap lands on #signal-feedback via outerHTML, keeping the toast the
+      single source of signal feedback.
+    - Gate versions and undo windows are echoed as hidden inputs so the server
+      can reject stale approvals without touching mutable state.
+    - The rendered subtree is keyboard-reachable and exposes ARIA roles,
+      live-region hints and kbd hints for every primary action.
+*/}}
+
+{{define "inspector_panels"}}
+<div id="inspector-panels" class="pane-scroll pane-inspector" data-wf-id="{{.WorkflowID}}" data-run-state="{{.RunState}}" data-gate-stage="{{.GateStage}}" data-gate-version="{{.GateVersion}}" data-undo-window-sec="{{.UndoWindowSec}}">
+  {{if .ErrorCode}}
+  <div class="state-banner state-banner--error" role="alert" aria-live="assertive">
+    <span class="panel__title">{{.ErrorCode}}</span>
+    <p class="min-w-0">{{if .ErrorMessage}}{{.ErrorMessage}}{{else}}The inspector could not be rendered for this workflow.{{end}}</p>
+  </div>
+  {{end}}
+  {{if .Feedback}}
+  {{template "signal_feedback_toast" .Feedback}}
+  {{end}}
+  {{template "pre_video_gate_panel" .}}
+  {{template "scene_regen_drawer" .}}
+  {{template "word_sync_ass_tape" .}}
+</div>
+{{end}}
+
+{{define "pre_video_gate_panel"}}
+<section id="pre-video-gate" class="panel" aria-label="Pre-Video Gate">
+  <header class="panel__header">
+    <h2 class="panel__title">Pre-Video Gate</h2>
+    <span class="telemetry-pill tnum" data-field="gate-stage">{{if .GateStage}}{{.GateStage}}{{else}}idle{{end}}</span>
+    <span class="telemetry-pill tnum" data-field="gate-version">gate v{{.GateVersion}}</span>
+    <span class="telemetry-pill tnum" data-field="undo-window">{{.UndoWindowSec}}s undo</span>
+    {{if .IsReadOnly}}
+    <span class="telemetry-pill" data-field="read-only">read only</span>
+    {{end}}
+  </header>
+
+  <div class="card">
+    {{if eq .GateStage "script"}}
+    <form class="min-w-0" method="post" action="{{.ApproveScriptEndpoint}}" hx-post="{{.ApproveScriptEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
+      <input type="hidden" name="defer_undo" value="true">
+      <input type="hidden" name="undo_window_sec" value="{{.UndoWindowSec}}">
+      <input type="hidden" name="gate_version" value="{{.GateVersion}}">
+      <button type="submit" class="btn btn--approve btn--touch" data-signal="approve_script">
+        Approve Script for Overnight GPU
+        <kbd class="kbd">a</kbd>
+      </button>
+    </form>
+    {{end}}
+
+    {{if eq .GateStage "final"}}
+    <form class="min-w-0" method="post" action="{{.ApprovePublishEndpoint}}" hx-post="{{.ApprovePublishEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
+      <input type="hidden" name="defer_undo" value="true">
+      <input type="hidden" name="undo_window_sec" value="{{.UndoWindowSec}}">
+      <input type="hidden" name="gate_version" value="{{.GateVersion}}">
+      <button type="submit" class="btn btn--approve btn--touch" data-signal="approve_publish">
+        Approve Publish
+        <kbd class="kbd">a</kbd>
+      </button>
+    </form>
+    {{end}}
+
+    {{if and (not .IsReadOnly) .MarkManualUploadEndpoint}}
+    <form class="min-w-0" method="post" action="{{.MarkManualUploadEndpoint}}" hx-post="{{.MarkManualUploadEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
+      <input type="hidden" name="gate_version" value="{{.GateVersion}}">
+      <button type="submit" class="btn btn--secondary btn--touch" data-signal="mark_manual_upload">
+        Mark Manual Upload
+        <kbd class="kbd">m</kbd>
+      </button>
+    </form>
+    {{end}}
+
+    {{if not .IsReadOnly}}
+    <form class="min-w-0" method="post" action="{{.RejectEndpoint}}" hx-post="{{.RejectEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
+      <input type="hidden" name="gate_version" value="{{.GateVersion}}">
+      <fieldset class="card">
+        <legend class="panel__title">Reject reason</legend>
+        {{range .ReasonCodes}}
+        <label class="min-w-0">
+          <input type="radio" name="reason_code" value="{{.Code}}">
+          <span>{{.Label}}</span>
+          <span class="sr-only">{{.Description}}</span>
+        </label>
+        {{end}}
+      </fieldset>
+      <label class="sr-only" for="reject-notes">Rejection notes</label>
+      <textarea id="reject-notes" name="notes" class="textarea" rows="3" placeholder="Optional notes for the overnight log"></textarea>
+      <button type="submit" class="btn btn--danger btn--touch" data-signal="reject">
+        Reject
+        <kbd class="kbd">x</kbd>
+      </button>
+    </form>
+    {{else}}
+    <p class="min-w-0">Signals are disabled for this viewer; the gate is presented for review only.</p>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+{{define "scene_regen_drawer"}}
+<aside id="scene-regen-drawer" class="panel" aria-label="Scene Regeneration Drawer" aria-expanded="false">
+  <header class="panel__header">
+    <h2 class="panel__title">Scene Regeneration</h2>
+    <span class="telemetry-pill tnum" data-field="scene">scene {{.SelectedScene}} / {{.SceneCount}}</span>
+    <span class="telemetry-pill tnum" data-field="stock-candidates">{{.StockCandidateCount}} stock</span>
+  </header>
+
+  <div class="card">
+    <form class="min-w-0" method="post" action="{{.RegenSceneEndpoint}}" hx-post="{{.RegenSceneEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
+      <input type="hidden" name="gate_version" value="{{.GateVersion}}">
+
+      <label class="sr-only" for="regen-scene-number">Scene number</label>
+      <select id="regen-scene-number" name="scene_number" class="select" data-role="scene-picker">
+        {{range .Scenes}}
+        <option value="{{.Number}}"{{if eq .Number $.SelectedScene}} selected{{end}}>Scene {{.Number}}</option>
+        {{end}}
+      </select>
+
+      <fieldset class="card">
+        <legend class="panel__title">Scope</legend>
+        {{range .RegenScopes}}
+        <label class="min-w-0">
+          <input type="radio" name="scope" value="{{.Scope}}"{{if not .Allowed}} disabled{{end}}>
+          <span>{{.Label}}</span>
+          <span class="telemetry-pill tnum" data-field="latency">{{.LatencyHint}}</span>
+          <span class="telemetry-pill tnum" data-field="compute">{{.ComputeHint}}</span>
+          {{if not .Allowed}}
+          <span class="sr-only">Unavailable for this workflow.</span>
+          {{end}}
+        </label>
+        {{end}}
+      </fieldset>
+
+      <label class="sr-only" for="regen-stock-candidate">Stock candidate index</label>
+      <select id="regen-stock-candidate" name="stock_candidate_index" class="select" data-role="stock-picker">
+        <option value="">Automatic</option>
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="3">3</option>
+      </select>
+
+      <label class="sr-only" for="regen-prompt-override">Prompt override</label>
+      <textarea id="regen-prompt-override" name="prompt_override" class="textarea" rows="3" placeholder="Optional prompt override (leave blank to reuse the locked prompt)"></textarea>
+
+      <button type="submit" class="btn btn--primary btn--touch" data-signal="regen_scene"{{if .IsReadOnly}} disabled{{end}}>
+        Regenerate Scene
+        <kbd class="kbd">r</kbd>
+      </button>
+    </form>
+  </div>
+</aside>
+{{end}}
+
+{{define "word_sync_ass_tape"}}
+<section id="ass-word-tape" class="panel" aria-label="Word-Sync ASS Tape" data-active-word="{{.ASSTape.ActiveWordIndex}}">
+  <header class="panel__header">
+    <h2 class="panel__title">Word-Sync ASS Tape</h2>
+    {{if .ASSTape.Available}}
+    <span class="telemetry-pill tnum" data-field="word-count">{{.ASSTape.WordCount}} words</span>
+    <span class="telemetry-pill tnum" data-field="duration">{{.ASSTape.DurationFormatted}}</span>
+    {{end}}
+  </header>
+
+  {{if not .ASSTape.Available}}
+  <div class="state-banner state-banner--degraded" role="status">{{if .ASSTape.DegradedMessage}}{{.ASSTape.DegradedMessage}}{{else}}Alignment metadata unavailable -- full script shown{{end}}</div>
+  {{else}}
+  <div class="card">
+    {{range .ASSTape.Cues}}
+    <div class="card min-w-0" data-cue-number="{{.CueNumber}}" data-scene-number="{{.SceneNumber}}" data-start-sec="{{.StartSec}}" data-end-sec="{{.EndSec}}">
+      <header class="panel__header">
+        <span class="panel__title">Cue {{.CueNumber}}</span>
+        <span class="telemetry-pill tnum" data-field="cue-scene">scene {{.SceneNumber}}</span>
+        <span class="mono-tnum" data-field="cue-start">{{.StartFormatted}}</span>
+        <span class="mono-tnum" data-field="cue-end">{{.EndFormatted}}</span>
+      </header>
+      <div class="min-w-0" data-role="word-row">
+        {{range .Words}}
+        <button type="button" class="word-token{{if .Active}} is-active{{end}}" data-word-index="{{.Index}}" data-start="{{.StartAttr}}" data-end="{{.EndAttr}}" data-start-label="{{.StartFormatted}}">{{.Word}}</button>
+        {{if .Interpolated}}
+        <span class="sr-only">Interpolated timing, scene {{.SceneNumber}}, {{.StartSec}} to {{.EndSec}} seconds.</span>
+        {{end}}
+        {{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+
+  {{if .ASSTape.Editable}}
+  <div class="card">
+    <form class="min-w-0" method="post" action="{{.ReburnSubtitlesEndpoint}}" hx-post="{{.ReburnSubtitlesEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
+      <input type="hidden" name="gate_version" value="{{.GateVersion}}">
+      <label class="sr-only" for="word-timings-json">Word timings JSON</label>
+      <textarea id="word-timings-json" name="word_timings_json" class="textarea mono-tnum" rows="6" spellcheck="false">{{.WordTimingsJSON}}</textarea>
+      <button type="submit" class="btn btn--secondary btn--touch" data-signal="reburn_subtitles">
+        Reburn Subtitles (Zero GPU)
+        <kbd class="kbd">s</kbd>
+      </button>
+    </form>
+  </div>
+  {{end}}
+</section>
+{{end}}
+
+{{define "signal_feedback_toast"}}
+<div id="signal-feedback" class="toast{{if .UndoPending}} state-banner--pending{{else}} state-banner--approved{{end}}" role="status" aria-live="polite" data-status="{{.Status}}" data-undo-pending="{{.UndoPending}}" data-undo-window-sec="{{.UndoWindowSec}}">
+  <header class="panel__header">
+    <span class="panel__title">{{if .SignalName}}{{.SignalName}}{{else}}Signal{{end}}</span>
+    <span class="telemetry-pill tnum" data-field="status">{{.Status}}</span>
+    {{if .NextState}}
+    <span class="telemetry-pill tnum" data-field="next-state">{{.NextState}}</span>
+    {{end}}
+    <span class="telemetry-pill tnum" data-field="gate-version">gate v{{.GateVersion}}</span>
+    {{if .Scope}}
+    <span class="telemetry-pill tnum" data-field="scope">{{.Scope}}</span>
+    {{end}}
+    {{if .VideoID}}
+    <span class="mono-tnum" data-field="video-id">{{.VideoID}}</span>
+    {{end}}
+    {{if .SceneNumber}}
+    <span class="telemetry-pill tnum" data-field="scene-number">scene {{.SceneNumber}}</span>
+    {{end}}
+  </header>
+  <p class="min-w-0">{{if .Message}}{{.Message}}{{else}}Signal accepted.{{end}}</p>
+  {{if .Detail}}
+  <p class="min-w-0">{{.Detail}}</p>
+  {{end}}
+  {{if .UndoPending}}
+  <button type="button" class="btn btn--danger btn--touch" data-action="undo-signal" data-workflow-id="{{.WorkflowID}}" data-signal-name="{{.SignalName}}">
+    Undo
+    <span class="tnum" data-role="undo-countdown">{{.UndoWindowSec}}s</span>
+  </button>
+  {{end}}
+</div>
+{{end}}
