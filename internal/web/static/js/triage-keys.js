@@ -34,7 +34,17 @@
   var EDITABLE = "input, textarea, select, [contenteditable=\"true\"]";
   var BARE_KEYS = ["j", "k", " ", ",", ".", "[", "]", "<", ">", "a", "x", "r", "s", "m", "/", "?"]
     .concat("123456789".split(""));
-  var lastTrigger = null, pending = null, refreshing = false;
+  var lastTrigger = null, pending = null, refreshing = false, source = null;
+  var ZONE_LABELS = {
+    "off": "Safe-Zone: Off",
+    "dead_zones": "Safe-Zone: HUD Dead Zones",
+    "word_sync": "Safe-Zone: Dead Zones + Word-Sync Focus"
+  };
+  var MODE_LABELS = {
+    "final_mix": "Final Mix",
+    "solo_narration": "Solo Narration",
+    "muted": "Muted"
+  };
 
   function id(name) { return document.getElementById(name); }
   function root() { return id("detail-workspace") || document; }
@@ -109,8 +119,8 @@
   }
 
   function stages() {
-    var box = root(), stage = q(box, ".video-stage") || box;
-    return { video: q(box, "video.video-stage__media"), audio: q(stage, "audio") };
+    var box = root();
+    return { video: q(box, "video.video-stage__media"), audio: q(box, "audio") };
   }
   function media() { var pair = stages(); return pair.video || pair.audio || null; }
   function markPlay(playing) {
@@ -191,6 +201,8 @@
     overlay.setAttribute("data-safezone-mode", next);
     overlay.classList.toggle("hidden", next === "off");
     pressed("safe_zone", next !== "off");
+    var lbl = q(root(), "[data-toggle-label=\"safe_zone\"]");
+    if (lbl && ZONE_LABELS[next]) { lbl.textContent = ZONE_LABELS[next]; }
     if (next === "word_sync") { soft(id("ass-word-tape")); }
     return true;
   }
@@ -208,7 +220,10 @@
     var next = MODES[(MODES.indexOf(keep.getAttribute("data-audio-mode") || MODES[0]) + 1 + MODES.length) % MODES.length];
     if (pair.video) { applyMode(pair.video, next, true, null); }
     if (pair.audio) { applyMode(pair.audio, next, false, pair.video); }
-    pressed("audio_mode", next !== "final_mix"); return true;
+    pressed("audio_mode", next !== "final_mix");
+    var lbl = q(root(), "[data-toggle-label=\"audio_mode\"]");
+    if (lbl && MODE_LABELS[next]) { lbl.textContent = MODE_LABELS[next]; }
+    return true;
   }
   function focusReason() {
     var field = q(root(), "input[name=\"reason_code\"]") || q(document, "input[name=\"reason_code\"]");
@@ -217,6 +232,7 @@
   }
   function openRegen() {
     var drawer = id("scene-regen-drawer"); if (!drawer) { return false; }
+    lastTrigger = document.activeElement;
     drawer.setAttribute("aria-expanded", "true");
     return focusField(q(drawer, "input[name=\"scope\"]:not([disabled])") ||
       q(drawer, "select[name=\"scene_number\"]:not([disabled])"));
@@ -232,7 +248,9 @@
     var entry = pending; pending = null;
     window.clearTimeout(entry.timer);
     if (entry.region) { entry.region.textContent = "Approval dispatched"; }
-    window.fetch(entry.form.action, { method: "POST", body: new FormData(entry.form),
+    var fd = new FormData(entry.form);
+    if (typeof fd.set === "function") { fd.set("defer_undo", "false"); }
+    window.fetch(entry.form.action, { method: "POST", body: fd,
       credentials: "same-origin", keepalive: true }).catch(function () {
       /* The next poll renders the server-side failure toast. */
     });
@@ -299,11 +317,11 @@
   }
 
   function onEscape(ev) {
-    if (editable(ev.target)) { return; }
     var dialog = topDialog();
     if (dialog) { ev.preventDefault(); shut(dialog); restoreFocus(); return; }
-    if (cancel()) { ev.preventDefault(); return; }
     if (closeRegen()) { ev.preventDefault(); restoreFocus(); return; }
+    if (editable(ev.target)) { return; }
+    if (cancel()) { ev.preventDefault(); return; }
     restoreFocus();
   }
   var KEYS = {
@@ -337,6 +355,24 @@
     if (!origin) { return; }
     var trigger = origin.closest("[data-dialog-target]");
     if (trigger) { ev.preventDefault(); open(trigger.getAttribute("data-dialog-target")); return; }
+    var toggle = origin.closest("[data-toggle]");
+    if (toggle) {
+      var kind = toggle.getAttribute("data-toggle");
+      if (kind === "safe_zone") { ev.preventDefault(); cycleZone(); return; }
+      if (kind === "audio_mode") { ev.preventDefault(); cycleMode(); return; }
+      if (kind === "regen_drawer") {
+        ev.preventDefault();
+        var drawer = id("scene-regen-drawer");
+        if (drawer && drawer.getAttribute("aria-expanded") === "true") { closeRegen(); restoreFocus(); } else { openRegen(); }
+        return;
+      }
+    }
+    var action = origin.closest("[data-action]");
+    if (action) {
+      var act = action.getAttribute("data-action");
+      if (act === "approve") { ev.preventDefault(); queueApproval(); return; }
+      if (act === "reject") { ev.preventDefault(); focusReason(); return; }
+    }
     var token = origin.closest(".word-token[data-start]");
     if (token) { seekTo(token); }
   }
@@ -347,11 +383,48 @@
     }
   }
   function onClose(ev) { if (ev.target && ev.target.tagName === "DIALOG") { restoreFocus(); } }
+  function setSSEField(name, text) {
+    var el = q(document, "[data-sse-field=\"" + name + "\"]");
+    if (el) { el.textContent = text; }
+  }
+  function toggleSSEBanner(show) {
+    var banner = q(document, "[data-sse-banner]");
+    if (banner) { banner.classList.toggle("hidden", !show); }
+  }
+  function bindSSE() {
+    var health = id("ops-health-workspace");
+    var sseURL = health ? health.getAttribute("data-sse-endpoint") : "";
+    if (!sseURL || typeof window.EventSource !== "function") { return; }
+    source = new window.EventSource(sseURL);
+    source.addEventListener("health_snapshot", function (ev) {
+      toggleSSEBanner(false);
+      try {
+        var snap = JSON.parse(ev.data);
+        if (snap && snap.VLLM && typeof snap.VLLM.MemAvailableGiB === "number") {
+          setSSEField("mem-available", snap.VLLM.MemAvailableGiB.toFixed(1) + " GiB");
+        }
+        if (snap && typeof snap.QueuedReadyCount === "number") {
+          setSSEField("queued-ready", String(snap.QueuedReadyCount));
+        }
+      } catch (e) { /* Ignore malformed SSE JSON payload. */ }
+    });
+    source.addEventListener("stage_progress", function () {
+      toggleSSEBanner(false);
+    });
+    source.onerror = function () {
+      toggleSSEBanner(true);
+      say("Live Telemetry Disconnected -- Reconnecting...");
+    };
+  }
   function bind() {
     [["keydown", onKey, false], ["keydown", onPaletteKey, false], ["click", onClick, false],
       ["input", onInput, false], ["error", onMediaError, true], ["close", onClose, true]]
       .forEach(function (entry) { document.addEventListener(entry[0], entry[1], entry[2]); });
-    window.addEventListener("beforeunload", function () { if (pending) { flush(); } });
+    bindSSE();
+    window.addEventListener("beforeunload", function () {
+      if (pending) { flush(); }
+      if (source && typeof source.close === "function") { source.close(); source = null; }
+    });
   }
   if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", bind); } else { bind(); }
 })();

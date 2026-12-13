@@ -150,8 +150,8 @@ func TestDetailViewModelSafeZoneGeometry(t *testing.T) {
 	if off.Label == "" {
 		t.Error("off overlay Label is empty")
 	}
-	if len(off.DeadZones) != 0 || len(off.SafeGuides) != 0 {
-		t.Errorf("off overlay has %d dead zones / %d guides, want 0 / 0", len(off.DeadZones), len(off.SafeGuides))
+	if len(off.DeadZones) != 4 || len(off.SafeGuides) != 2 {
+		t.Errorf("off overlay has %d dead zones / %d guides, want 4 / 2", len(off.DeadZones), len(off.SafeGuides))
 	}
 
 	deadZones := map[string]SafeZoneRect{
@@ -160,10 +160,10 @@ func TestDetailViewModelSafeZoneGeometry(t *testing.T) {
 		"Right":  {Class: "sz-dead", X: 900, Y: 860, Width: 180, Height: 640},
 		"Left":   {Class: "sz-dead", X: 0, Y: 220, Width: 72, Height: 1280},
 	}
-	for _, mode := range []SafeZoneMode{SafeZoneModeDeadZones, SafeZoneModeWordSync} {
+	for _, mode := range []SafeZoneMode{SafeZoneModeOff, SafeZoneModeDeadZones, SafeZoneModeWordSync} {
 		overlay := BuildSafeZoneOverlay(mode)
-		if !overlay.Visible {
-			t.Fatalf("overlay(%q) Visible = false, want true", mode)
+		if wantVisible := mode != SafeZoneModeOff; overlay.Visible != wantVisible {
+			t.Fatalf("overlay(%q) Visible = %v, want %v", mode, overlay.Visible, wantVisible)
 		}
 		if overlay.WordSyncFocus != (mode == SafeZoneModeWordSync) {
 			t.Errorf("overlay(%q) WordSyncFocus = %v", mode, overlay.WordSyncFocus)
@@ -389,6 +389,7 @@ func TestDetailViewModelQueryAndFiveStates(t *testing.T) {
 
 	nominal := detailBaseSnapshot(db.RunStateAwaitingFinalReview, time.Time{})
 	nominal.Run.FinalS3Key = detailStrPtr("runs/wf-1/final_v1.mp4")
+	nominal.Run.RenderProvenance = "deterministic"
 	nominal.WordTimingsAvailable = true
 	nominal.Script = detailValidScript()
 	nominal.WERPercent = detailTestFloat(3.5)
@@ -462,6 +463,15 @@ func TestDetailViewModelQueryAndFiveStates(t *testing.T) {
 				}
 				if !d.HasVideo || d.IsDegraded {
 					t.Errorf("HasVideo/IsDegraded = %v/%v, want true/false", d.HasVideo, d.IsDegraded)
+				}
+				if d.ProvenanceBadge.State != "approved" {
+					t.Errorf("ProvenanceBadge.State = %q, want approved", d.ProvenanceBadge.State)
+				}
+				if d.Panels.WorkflowID != detailTestWorkflow {
+					t.Errorf("Panels.WorkflowID = %q, want %q", d.Panels.WorkflowID, detailTestWorkflow)
+				}
+				if d.Panels.GateStage != "final" {
+					t.Errorf("Panels.GateStage = %q, want final", d.Panels.GateStage)
 				}
 			},
 		},

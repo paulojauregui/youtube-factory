@@ -52,7 +52,7 @@
 {{define "alerts"}}
   {{- with .OAuthAlert }}
     {{- if .Code }}
-      <div class="state-banner state-banner--error" role="alert" aria-live="assertive" aria-atomic="true">
+      <div class="state-banner state-banner--error">
         <div class="min-w-0">
           <strong>{{.Code}}</strong>
           <p>{{.Message}}</p>
@@ -169,6 +169,7 @@
       {{- end }}
     {{- end }}
   {{- end }}
+  <h1 class="page-title sr-only">Review Queue</h1>
 
   {{- if eq .State "loading" }}
     {{- template "queue_loading" . }}
@@ -214,35 +215,35 @@
     <span class="telemetry-pill">Loading</span>
   </div>
   <div class="min-w-0" aria-hidden="true">
-    <article class="skeleton skeleton-queue-card">
+    <article class="skeleton-queue-card">
       <span class="skeleton skeleton-queue-thumb"></span>
       <div class="queue-card__body">
         <span class="skeleton skeleton-line skeleton-line--title"></span>
         <span class="skeleton skeleton-line skeleton-line--meta"></span>
       </div>
     </article>
-    <article class="skeleton skeleton-queue-card">
+    <article class="skeleton-queue-card">
       <span class="skeleton skeleton-queue-thumb"></span>
       <div class="queue-card__body">
         <span class="skeleton skeleton-line skeleton-line--title"></span>
         <span class="skeleton skeleton-line skeleton-line--meta"></span>
       </div>
     </article>
-    <article class="skeleton skeleton-queue-card">
+    <article class="skeleton-queue-card">
       <span class="skeleton skeleton-queue-thumb"></span>
       <div class="queue-card__body">
         <span class="skeleton skeleton-line skeleton-line--title"></span>
         <span class="skeleton skeleton-line skeleton-line--meta"></span>
       </div>
     </article>
-    <article class="skeleton skeleton-queue-card">
+    <article class="skeleton-queue-card">
       <span class="skeleton skeleton-queue-thumb"></span>
       <div class="queue-card__body">
         <span class="skeleton skeleton-line skeleton-line--title"></span>
         <span class="skeleton skeleton-line skeleton-line--meta"></span>
       </div>
     </article>
-    <article class="skeleton skeleton-queue-card">
+    <article class="skeleton-queue-card">
       <span class="skeleton skeleton-queue-thumb"></span>
       <div class="queue-card__body">
         <span class="skeleton skeleton-line skeleton-line--title"></span>
@@ -461,7 +462,7 @@
         {{- if .IsExpiringSoon }}
         <span class="telemetry-pill tnum">{{.ExpiringBadgeLabel}}</span>
         {{- end }}
-        <span>{{.TimeoutActionHint}}</span>
+        <span class="tnum">{{.TimeoutActionHint}}</span>
         <span class="tnum">Rank {{.PriorityRank}}</span>
       </div>
       <p class="queue-card__meta">

@@ -38,9 +38,14 @@ Post-conditions:
 
 {{define "alerts"}}
 {{- if .AlertCode}}
-<div class="state-banner state-banner--error" role="alert" aria-live="assertive" aria-atomic="true">
+<div class="state-banner {{if eq .State "degraded"}}state-banner--degraded{{else}}state-banner--error{{end}}">
   <strong>{{.AlertCode}}</strong>
   <p class="min-w-0">{{.AlertMessage}}</p>
+  {{- if and (eq .AlertCode "YT_OAUTH_EXPIRED") .ExpiredSlugs}}
+  <p class="min-w-0">Affected channels:
+    {{- range .ExpiredSlugs}} <span class="mono-tnum">{{.}}</span>{{end}}
+  </p>
+  {{- end}}
   {{- if .AlertActionHref}}
   <a class="btn btn--secondary" href="{{.AlertActionHref}}">{{.AlertActionLabel}}</a>
   {{- end}}
@@ -63,7 +68,7 @@ Post-conditions:
   {{- if eq .State "loading"}}
   <section class="panel" aria-busy="true" aria-live="polite" aria-label="Loading Channels">
     <div class="panel__header">
-      <h2 class="panel__title">Channels</h2>
+      <h1 class="page-title">Channels and Brand Accounts</h1>
     </div>
     <div class="skeleton skeleton-table-row"></div>
     <div class="skeleton skeleton-table-row"></div>
@@ -75,18 +80,20 @@ Post-conditions:
   </section>
   {{- else if eq .State "empty"}}
   <section class="state-empty" aria-label="No Channels Configured">
+    <h1 class="page-title">Channels and Brand Accounts</h1>
     <p class="min-w-0">No channels are configured yet. Add channel entries to <span class="mono-tnum">config/channels.yaml</span> and then run <span class="mono-tnum">cmd/schedule-sync</span> to materialize schedules for the 7-channel roster.</p>
     <a class="btn btn--secondary" href="/channels">Refresh</a>
   </section>
   {{- else if and (eq .State "error") (not .Rows)}}
   <section class="state-banner state-banner--error" role="alert" aria-live="assertive">
+    <h1 class="page-title">Channels and Brand Accounts</h1>
     <strong>{{.ErrorCode}}</strong>
     <p class="min-w-0">{{.ErrorMessage}}</p>
     <button type="button" class="btn btn--secondary" hx-get="/channels" hx-target="#ops-channels-workspace" hx-swap="outerHTML">Retry</button>
   </section>
   {{- else}}
-    {{- if .AlertCode}}
-    <div class="state-banner state-banner--error" role="alert" aria-live="assertive">
+    {{- if and .IsFragment .AlertCode}}
+    <div class="state-banner {{if eq .State "degraded"}}state-banner--degraded{{else}}state-banner--error{{end}}" {{if eq .State "degraded"}}role="status" aria-live="polite"{{else}}role="alert" aria-live="assertive"{{end}}>
       <strong>{{.AlertCode}}</strong>
       <p class="min-w-0">{{.AlertMessage}}</p>
       {{- if and (eq .AlertCode "YT_OAUTH_EXPIRED") .ExpiredSlugs}}
@@ -99,80 +106,82 @@ Post-conditions:
   <div id="ops-channel-feedback" aria-live="polite"></div>
   <section class="panel" aria-label="7-Channel and OAuth2 Brand Account Manager">
     <div class="panel__header">
-      <h2 class="panel__title">Channels and Brand Accounts</h2>
+      <h1 class="page-title">Channels and Brand Accounts</h1>
     </div>
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Slug</th>
-          <th scope="col">Niche</th>
-          <th scope="col">YouTube Channel ID</th>
-          <th scope="col">OAuth2 Status</th>
-          <th scope="col">Token Expiry</th>
-          <th scope="col">Last Verified</th>
-          <th scope="col">Gate Policy</th>
-          <th scope="col">Timeout Action</th>
-          <th scope="col">Schedule</th>
-          <th scope="col">Reserved Daily Slots</th>
-          <th scope="col">Priority Weight</th>
-          <th scope="col">Publish Cadence Hours</th>
-          <th scope="col">Max Daily Uploads</th>
-          <th scope="col">Brand Tokens</th>
-          <th scope="col">Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .Rows}}
-        <tr data-slug="{{.Slug}}" data-oauth-status="{{.OAuthStatus}}" data-primary-color="{{.PrimaryColor}}">
-          <td class="mono-tnum">{{.Slug}}</td>
-          <td class="min-w-0">{{.Niche}}</td>
-          <td class="mono-tnum">{{.YTChannelID}}</td>
-          <td>
-            {{- template "status_badge" .OAuthBadge}}
-            {{- if .ExpiringSoon}}
-            <span class="telemetry-pill">Expiring soon</span>
-            {{- end}}
-            {{- if .LastError}}
-            <p class="min-w-0">{{.LastError}}</p>
-            {{- end}}
-          </td>
-          <td class="tnum">{{.TokenExpiryFormatted}}</td>
-          <td class="tnum">{{.LastVerifiedFormatted}}</td>
-          <td class="mono-tnum">{{.GatePolicy}}</td>
-          <td class="mono-tnum">{{.TimeoutAction}}</td>
-          <td>{{- template "status_badge" .ScheduleBadge}}</td>
-          <td class="tnum">{{.ReservedDailySlots}}</td>
-          <td class="tnum">{{.PriorityWeight}}</td>
-          <td class="tnum">{{.PublishCadenceHours}}</td>
-          <td class="tnum">{{.MaxDailyUploads}}</td>
-          <td class="min-w-0">
-            <span class="mono-tnum">{{.FontFamily}}</span>
-            <span class="mono-tnum">{{.LUTName}}</span>
-            <span class="mono-tnum" data-brand-token="{{.PrimaryColor}}">{{.PrimaryColor}}</span>
-          </td>
-          <td>
-            {{- if .SchedulePaused}}
-            <form method="post" action="{{.ResumeEndpoint}}" hx-post="{{.ResumeEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
-              <button type="submit" class="btn btn--secondary">Resume Schedule</button>
-            </form>
-            {{- else}}
-            <form method="post" action="{{.PauseEndpoint}}" hx-post="{{.PauseEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
-              <button type="submit" class="btn btn--ghost">Pause Schedule</button>
-            </form>
-            {{- end}}
-            <form method="post" action="{{.ReauthEndpoint}}" hx-post="{{.ReauthEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
-              <label class="sr-only" for="token-json-{{.Slug}}">OAuth token JSON for {{.Slug}}</label>
-              <textarea id="token-json-{{.Slug}}" name="token_json" class="textarea" rows="2" placeholder="Paste Brand Account token JSON"></textarea>
-              <button type="submit" class="btn btn--primary">Re-Authorize Brand Account</button>
-            </form>
-            <form method="post" action="{{.VerifyEndpoint}}" hx-post="{{.VerifyEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
-              <button type="submit" class="btn btn--secondary">Verify (1-unit Probe)</button>
-            </form>
-          </td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Slug</th>
+            <th scope="col">Niche</th>
+            <th scope="col">YouTube Channel ID</th>
+            <th scope="col">OAuth2 Status</th>
+            <th scope="col">Token Expiry</th>
+            <th scope="col">Last Verified</th>
+            <th scope="col">Gate Policy</th>
+            <th scope="col">Timeout Action</th>
+            <th scope="col">Schedule</th>
+            <th scope="col">Reserved Daily Slots</th>
+            <th scope="col">Priority Weight</th>
+            <th scope="col">Publish Cadence Hours</th>
+            <th scope="col">Max Daily Uploads</th>
+            <th scope="col">Brand Tokens</th>
+            <th scope="col">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .Rows}}
+          <tr data-slug="{{.Slug}}" data-oauth-status="{{.OAuthStatus}}" data-primary-color="{{.PrimaryColor}}">
+            <td class="mono-tnum">{{.Slug}}</td>
+            <td class="min-w-0">{{.Niche}}</td>
+            <td class="mono-tnum">{{.YTChannelID}}</td>
+            <td>
+              {{- template "status_badge" .OAuthBadge}}
+              {{- if .ExpiringSoon}}
+              <span class="telemetry-pill">Expiring soon</span>
+              {{- end}}
+              {{- if .LastError}}
+              <p class="min-w-0">{{.LastError}}</p>
+              {{- end}}
+            </td>
+            <td class="tnum">{{.TokenExpiryFormatted}}</td>
+            <td class="tnum">{{.LastVerifiedFormatted}}</td>
+            <td class="mono-tnum">{{.GatePolicy}}</td>
+            <td class="mono-tnum">{{.TimeoutAction}}</td>
+            <td>{{- template "status_badge" .ScheduleBadge}}</td>
+            <td class="tnum">{{.ReservedDailySlots}}</td>
+            <td class="tnum">{{.PriorityWeight}}</td>
+            <td class="tnum">{{.PublishCadenceHours}}</td>
+            <td class="tnum">{{.MaxDailyUploads}}</td>
+            <td class="min-w-0">
+              <span class="mono-tnum">{{.FontFamily}}</span>
+              <span class="mono-tnum">{{.LUTName}}</span>
+              <span class="mono-tnum" data-brand-token="{{.PrimaryColor}}">{{.PrimaryColor}}</span>
+            </td>
+            <td>
+              {{- if .SchedulePaused}}
+              <form method="post" action="{{.ResumeEndpoint}}" hx-post="{{.ResumeEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
+                <button type="submit" class="btn btn--secondary">Resume Schedule</button>
+              </form>
+              {{- else}}
+              <form method="post" action="{{.PauseEndpoint}}" hx-post="{{.PauseEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
+                <button type="submit" class="btn btn--ghost">Pause Schedule</button>
+              </form>
+              {{- end}}
+              <form method="post" action="{{.ReauthEndpoint}}" hx-post="{{.ReauthEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
+                <label class="sr-only" for="token-json-{{.Slug}}">OAuth token JSON for {{.Slug}}</label>
+                <textarea id="token-json-{{.Slug}}" name="token_json" class="textarea" rows="2" placeholder="Paste Brand Account token JSON"></textarea>
+                <button type="submit" class="btn btn--primary">Re-Authorize Brand Account</button>
+              </form>
+              <form method="post" action="{{.VerifyEndpoint}}" hx-post="{{.VerifyEndpoint}}" hx-target="#ops-channel-feedback" hx-swap="outerHTML">
+                <button type="submit" class="btn btn--secondary">Verify (1-unit Probe)</button>
+              </form>
+            </td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
   </section>
   {{- end}}
 </div>
@@ -200,7 +209,7 @@ Post-conditions:
   {{- if eq .State "loading"}}
   <section class="panel" aria-busy="true" aria-live="polite" aria-label="Loading GPU Health">
     <div class="panel__header">
-      <h2 class="panel__title">GPU Health</h2>
+      <h1 class="page-title">GPU Health and Overnight Window</h1>
     </div>
     <div class="kpi-grid">
       <div class="skeleton skeleton-kpi-card"></div>
@@ -234,9 +243,12 @@ Post-conditions:
     </div>
     {{- end}}
   <div id="ops-health-feedback" aria-live="polite"></div>
+  <div id="ops-sse-banner" class="state-banner state-banner--degraded hidden" role="status" aria-live="polite" data-sse-banner>
+    <p class="min-w-0">Live Telemetry Disconnected -- Reconnecting...</p>
+  </div>
   <section class="panel" aria-label="GPU Window and vLLM Telemetry">
     <div class="panel__header">
-      <h2 class="panel__title">GPU Window and vLLM Telemetry</h2>
+      <h1 class="page-title">GPU Health and Overnight Window</h1>
     </div>
     <div class="kpi-grid">
       <div class="card">
@@ -245,7 +257,7 @@ Post-conditions:
         </div>
         {{- template "status_badge" .VLLMBadge}}
         <p class="min-w-0">Endpoint: <span class="mono-tnum">{{.VLLMEndpoint}}</span></p>
-        <p class="min-w-0">Mem available: <span class="tnum">{{.MemAvailableFormatted}}</span></p>
+        <p class="min-w-0">Mem available: <span class="tnum" data-sse-field="mem-available">{{.MemAvailableFormatted}}</span></p>
         <p class="min-w-0">Lock path: <span class="mono-tnum">{{.LockPath}}</span></p>
         <p class="min-w-0">Pause mode: <span class="mono-tnum">{{.PauseMode}}</span></p>
         {{- if .PausedForWindow}}
@@ -258,7 +270,7 @@ Post-conditions:
         </div>
         {{- template "status_badge" .WindowBadge}}
         <p class="min-w-0">Window: <span class="tnum">{{.WindowScheduleLabel}}</span></p>
-        <p class="min-w-0">Queued ready runs: <span class="tnum">{{.QueuedReadyCount}}</span></p>
+        <p class="min-w-0">Queued ready runs: <span class="tnum" data-sse-field="queued-ready">{{.QueuedReadyCount}}</span></p>
         {{- if .WindowActive}}
         <span class="telemetry-pill">Window active</span>
         {{- else}}
@@ -269,7 +281,7 @@ Post-conditions:
           <button type="submit" class="btn btn--secondary">Re-Probe vLLM (:8000)</button>
         </form>
       </div>
-      <div class="card">
+      <div class="card" data-sse-field="stage-status">
         <div class="card__header">
           <h3 class="card__title">Stage Progress</h3>
         </div>
@@ -285,44 +297,46 @@ Post-conditions:
         <p class="min-w-0">No stage is currently in flight. Overnight batch stages appear here as they are claimed.</p>
         {{- end}}
       </div>
-      <div class="card">
-        <div class="card__header">
-          <h3 class="card__title">Worker Queues</h3>
-        </div>
-        {{- if .Workers}}
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th scope="col">Queue</th>
-              <th scope="col">State</th>
-              <th scope="col">Active Pollers</th>
-              <th scope="col">Pending Tasks</th>
-              <th scope="col">Last Heartbeat</th>
-            </tr>
-          </thead>
-          <tbody>
-            {{- range .Workers}}
-            <tr data-queue="{{.QueueName}}">
-              <td class="mono-tnum">{{.QueueName}}</td>
-              <td>{{- template "status_badge" .Badge}}</td>
-              <td class="tnum">{{.ActivePollers}}</td>
-              <td class="tnum">{{.PendingTasks}}</td>
-              <td class="tnum">{{.LastHeartbeatFormatted}}</td>
-            </tr>
-            {{- end}}
-          </tbody>
-        </table>
-        {{- else}}
-        <p class="min-w-0">No worker queues have reported yet.</p>
-        {{- end}}
-        {{- if .ReadyRunIDs}}
-        <p class="min-w-0">Ready run IDs:
-          {{- range .ReadyRunIDs}} <span class="mono-tnum">{{.}}</span>{{end}}
-        </p>
-        {{- end}}
-      </div>
     </div>
     <button type="button" class="btn btn--danger" data-dialog-target="urgent-render-dialog" aria-haspopup="dialog" aria-controls="urgent-render-dialog">Trigger Urgent Render</button>
+  </section>
+  <section class="panel" aria-label="Worker Queues">
+    <div class="panel__header">
+      <h2 class="panel__title">Worker Queues</h2>
+    </div>
+    {{- if .Workers}}
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Queue</th>
+            <th scope="col">State</th>
+            <th scope="col">Active Pollers</th>
+            <th scope="col">Pending Tasks</th>
+            <th scope="col">Last Heartbeat</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .Workers}}
+          <tr data-queue="{{.QueueName}}">
+            <td class="mono-tnum">{{.QueueName}}</td>
+            <td>{{- template "status_badge" .Badge}}</td>
+            <td class="tnum">{{.ActivePollers}}</td>
+            <td class="tnum">{{.PendingTasks}}</td>
+            <td class="tnum">{{.LastHeartbeatFormatted}}</td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
+    {{- else}}
+    <p class="min-w-0">No worker queues have reported yet.</p>
+    {{- end}}
+    {{- if .ReadyRunIDs}}
+    <p class="min-w-0">Ready run IDs:
+      {{- range .ReadyRunIDs}} <span class="mono-tnum">{{.}}</span>{{end}}
+    </p>
+    {{- end}}
   </section>
   <section class="panel" aria-label="Overnight Batch History">
     <div class="panel__header">
@@ -333,32 +347,34 @@ Post-conditions:
       <p class="min-w-0">No overnight batch history yet. The batch window runs <span class="tnum">{{.WindowScheduleLabel}}</span> with a <span class="tnum">05:30 PT</span> cutoff; dispatches then appear here.</p>
     </div>
     {{- else}}
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Batch Workflow ID</th>
-          <th scope="col">Phase</th>
-          <th scope="col">Stopped Reason</th>
-          <th scope="col">Dispatched</th>
-          <th scope="col">Completed</th>
-          <th scope="col">Started</th>
-          <th scope="col">Urgent Override</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .History}}
-        <tr data-batch="{{.BatchWorkflowID}}">
-          <td class="mono-tnum">{{.BatchWorkflowID}}</td>
-          <td class="mono-tnum">{{.Phase}}</td>
-          <td class="min-w-0">{{.StoppedReason}}</td>
-          <td class="tnum">{{.DispatchedCount}}</td>
-          <td class="tnum">{{.CompletedCount}}</td>
-          <td class="tnum">{{.StartedFormatted}}</td>
-          <td>{{- if .UrgentOverride}}<span class="telemetry-pill">Urgent override</span>{{- else}}<span class="telemetry-pill">Windowed</span>{{- end}}</td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Batch Workflow ID</th>
+            <th scope="col">Phase</th>
+            <th scope="col">Stopped Reason</th>
+            <th scope="col">Dispatched</th>
+            <th scope="col">Completed</th>
+            <th scope="col">Started</th>
+            <th scope="col">Urgent Override</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .History}}
+          <tr data-batch="{{.BatchWorkflowID}}">
+            <td class="mono-tnum">{{.BatchWorkflowID}}</td>
+            <td class="mono-tnum">{{.Phase}}</td>
+            <td class="min-w-0">{{.StoppedReason}}</td>
+            <td class="tnum">{{.DispatchedCount}}</td>
+            <td class="tnum">{{.CompletedCount}}</td>
+            <td class="tnum">{{.StartedFormatted}}</td>
+            <td>{{- if .UrgentOverride}}<span class="telemetry-pill">Urgent override</span>{{- else}}<span class="telemetry-pill">Windowed</span>{{- end}}</td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
     {{- end}}
   </section>
   <dialog id="urgent-render-dialog" class="modal-dialog" aria-labelledby="urgent-render-dialog-title">
@@ -407,7 +423,7 @@ Post-conditions:
 <div id="ops-analytics-workspace" class="workspace-grid" data-state="{{.State}}">
   <section class="panel" aria-label="Analytics Filters">
     <div class="panel__header">
-      <h2 class="panel__title">Analytics Filters</h2>
+      <h1 class="page-title">Channel and Video Analytics</h1>
     </div>
     <form method="get" action="/analytics">
       <label for="analytics-range">Range</label>
@@ -486,27 +502,27 @@ Post-conditions:
       <div class="card__header">
         <h3 class="card__title">Total Views</h3>
       </div>
-      <p class="tnum">{{.KPI.TotalViewsFormatted}}</p>
+      <p class="kpi-value tnum">{{.KPI.TotalViewsFormatted}}</p>
       <p class="min-w-0">Videos: <span class="tnum">{{.KPI.VideoCount}}</span></p>
     </div>
     <div class="card">
       <div class="card__header">
         <h3 class="card__title">Engaged Views</h3>
       </div>
-      <p class="tnum">{{.KPI.TotalEngagedViewsFormatted}}</p>
+      <p class="kpi-value tnum">{{.KPI.TotalEngagedViewsFormatted}}</p>
     </div>
     <div class="card">
       <div class="card__header">
         <h3 class="card__title">AVD / VVSA %</h3>
       </div>
-      <p class="tnum">{{.KPI.AvgViewDurationFormatted}}</p>
-      <p class="tnum">{{.KPI.AvgVVSAPctFormatted}}</p>
+      <p class="kpi-value tnum">{{.KPI.AvgViewDurationFormatted}}</p>
+      <p class="kpi-value tnum">{{.KPI.AvgVVSAPctFormatted}}</p>
     </div>
     <div class="card">
       <div class="card__header">
         <h3 class="card__title">Estimated RPM</h3>
       </div>
-      <p class="tnum">{{.KPI.AvgRPMFormatted}}</p>
+      <p class="kpi-value tnum">{{.KPI.AvgRPMFormatted}}</p>
     </div>
   </div>
   <section class="panel" aria-label="Channel Breakdown">
@@ -514,32 +530,34 @@ Post-conditions:
       <h2 class="panel__title">Channel Breakdown</h2>
     </div>
     {{- if .Channels}}
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Channel</th>
-          <th scope="col">Videos</th>
-          <th scope="col">Views</th>
-          <th scope="col">Engaged Views</th>
-          <th scope="col">AVD</th>
-          <th scope="col">VVSA</th>
-          <th scope="col">RPM</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .Channels}}
-        <tr data-channel="{{.ChannelSlug}}">
-          <td class="mono-tnum">{{.ChannelSlug}}</td>
-          <td class="tnum">{{.VideoCount}}</td>
-          <td class="tnum">{{.ViewsFormatted}}</td>
-          <td class="tnum">{{.EngagedViewsFormatted}}</td>
-          <td class="tnum">{{.AVDFormatted}}</td>
-          <td class="tnum">{{.VVSAFormatted}}</td>
-          <td class="tnum">{{.RPMFormatted}}</td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Channel</th>
+            <th scope="col">Videos</th>
+            <th scope="col">Views</th>
+            <th scope="col">Engaged Views</th>
+            <th scope="col">AVD</th>
+            <th scope="col">VVSA</th>
+            <th scope="col">RPM</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .Channels}}
+          <tr data-channel="{{.ChannelSlug}}">
+            <td class="mono-tnum">{{.ChannelSlug}}</td>
+            <td class="tnum">{{.VideoCount}}</td>
+            <td class="tnum">{{.ViewsFormatted}}</td>
+            <td class="tnum">{{.EngagedViewsFormatted}}</td>
+            <td class="tnum">{{.AVDFormatted}}</td>
+            <td class="tnum">{{.VVSAFormatted}}</td>
+            <td class="tnum">{{.RPMFormatted}}</td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
     {{- else}}
     <div class="state-empty" aria-label="No Channel Rollups">
       <p class="min-w-0">No channel rollups for the selected range.</p>
@@ -551,45 +569,47 @@ Post-conditions:
       <h2 class="panel__title">Per-Video Performance</h2>
     </div>
     {{- if .Videos}}
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Workflow ID</th>
-          <th scope="col">Channel</th>
-          <th scope="col">Topic Title</th>
-          <th scope="col">YouTube Video ID</th>
-          <th scope="col">Views</th>
-          <th scope="col">Engaged Views</th>
-          <th scope="col">AVD</th>
-          <th scope="col">Avg View Pct</th>
-          <th scope="col">VVSA</th>
-          <th scope="col">RPM</th>
-          <th scope="col">Provenance</th>
-          <th scope="col">Snapshot</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .Videos}}
-        <tr data-workflow="{{.WorkflowID}}">
-          <td class="mono-tnum">{{.WorkflowID}}</td>
-          <td class="mono-tnum">{{.ChannelSlug}}</td>
-          <td class="min-w-0">{{.TopicTitle}}</td>
-          <td class="mono-tnum">{{.YTVideoID}}</td>
-          <td class="tnum">{{.ViewsFormatted}}</td>
-          <td class="tnum">{{.EngagedViewsFormatted}}</td>
-          <td class="tnum">{{.AVDFormatted}}</td>
-          <td class="tnum">{{.AvgViewPctFormatted}}</td>
-          <td class="tnum">{{.VVSAFormatted}}</td>
-          <td class="tnum">{{.RPMFormatted}}</td>
-          <td>
-            {{- template "status_badge" .ProvenanceBadge}}
-            <span class="mono-tnum">{{.RenderProvenance}}</span>
-          </td>
-          <td class="tnum">{{.SnapshotFormatted}}</td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Workflow ID</th>
+            <th scope="col">Channel</th>
+            <th scope="col">Topic Title</th>
+            <th scope="col">YouTube Video ID</th>
+            <th scope="col">Views</th>
+            <th scope="col">Engaged Views</th>
+            <th scope="col">AVD</th>
+            <th scope="col">Avg View Pct</th>
+            <th scope="col">VVSA</th>
+            <th scope="col">RPM</th>
+            <th scope="col">Provenance</th>
+            <th scope="col">Snapshot</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .Videos}}
+          <tr data-workflow="{{.WorkflowID}}">
+            <td class="mono-tnum">{{.WorkflowID}}</td>
+            <td class="mono-tnum">{{.ChannelSlug}}</td>
+            <td class="min-w-0">{{.TopicTitle}}</td>
+            <td class="mono-tnum">{{.YTVideoID}}</td>
+            <td class="tnum">{{.ViewsFormatted}}</td>
+            <td class="tnum">{{.EngagedViewsFormatted}}</td>
+            <td class="tnum">{{.AVDFormatted}}</td>
+            <td class="tnum">{{.AvgViewPctFormatted}}</td>
+            <td class="tnum">{{.VVSAFormatted}}</td>
+            <td class="tnum">{{.RPMFormatted}}</td>
+            <td>
+              {{- template "status_badge" .ProvenanceBadge}}
+              <span class="mono-tnum">{{.RenderProvenance}}</span>
+            </td>
+            <td class="tnum">{{.SnapshotFormatted}}</td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
     {{- else}}
     <div class="state-empty" aria-label="No Video Rows">
       <p class="min-w-0">No per-video rows for the selected range and channel.</p>
@@ -601,24 +621,26 @@ Post-conditions:
       <h2 class="panel__title">Rejection Taxonomy</h2>
     </div>
     {{- if .Rejections}}
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th scope="col">Reason Code</th>
-          <th scope="col">Count</th>
-          <th scope="col">Share</th>
-        </tr>
-      </thead>
-      <tbody>
-        {{- range .Rejections}}
-        <tr data-reason="{{.ReasonCode}}">
-          <td class="mono-tnum">{{.ReasonCode}}</td>
-          <td class="tnum">{{.Count}}</td>
-          <td class="tnum">{{.ShareFormatted}}</td>
-        </tr>
-        {{- end}}
-      </tbody>
-    </table>
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">Reason Code</th>
+            <th scope="col">Count</th>
+            <th scope="col">Share</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .Rejections}}
+          <tr data-reason="{{.ReasonCode}}">
+            <td class="mono-tnum">{{.ReasonCode}}</td>
+            <td class="tnum">{{.Count}}</td>
+            <td class="tnum">{{.ShareFormatted}}</td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
     {{- else}}
     <div class="state-empty" aria-label="No Rejections Recorded">
       <p class="min-w-0">No rejections recorded for the selected range.</p>

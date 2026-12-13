@@ -67,7 +67,7 @@
     line-height: var(--leading-normal);
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
-    min-width: 375px;
+    min-width: 320px;
   }
 
   h1,
@@ -197,6 +197,7 @@
   .quota-strip {
     min-height: var(--quota-strip-height);
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-4);
@@ -222,6 +223,11 @@
 
   .workspace-grid > * {
     min-width: 0;
+  }
+
+  .workspace-grid > .state-banner,
+  .workspace-grid > .mobile-thumbbar {
+    grid-column: 1 / -1;
   }
 
   .mobile-thumbbar {
@@ -272,6 +278,12 @@
       padding: 0;
     }
 
+    .workspace-grid--detail {
+      grid-template-columns: minmax(0, 1fr) var(--rail-inspector-width);
+      gap: 0;
+      padding: 0;
+    }
+
     .pane-scroll {
       height: calc(100dvh - var(--topbar-height) - var(--quota-strip-height));
       overflow-y: auto;
@@ -302,7 +314,8 @@
       background-color: var(--bg-surface);
     }
 
-    .video-stage {
+    .video-stage,
+    .skeleton-stage {
       max-width: var(--stage-max-width-4k);
     }
   }
@@ -343,6 +356,52 @@
 
   .skip-link:focus-visible {
     top: var(--space-2);
+  }
+
+  /* --- Wide data table scroller ------------------------------------------ */
+  .table-scroll {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  /* --- Telemetry pill list ------------------------------------------------ */
+  .telemetry-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+  }
+
+  /* --- Page and KPI type scale -------------------------------------------- */
+  .page-title {
+    font-size: var(--text-xl);
+    line-height: var(--leading-tight);
+    font-weight: 700;
+    color: var(--text-primary);
+    margin: 0;
+  }
+
+  .kpi-value {
+    font-size: var(--text-2xl);
+    line-height: var(--leading-tight);
+    font-weight: 700;
+    color: var(--text-primary);
+    margin: 0;
+  }
+
+  /* --- Audio envelope bars ------------------------------------------------ */
+  .audio-envelope-bar {
+    fill: var(--status-generating-fg);
+  }
+
+  /* --- Scene regeneration drawer ------------------------------------------ */
+  #scene-regen-drawer[aria-expanded="false"] .drawer-body {
+    display: none;
   }
 
   /* --- Navigation and telemetry pills ---------------------------------- */
@@ -680,6 +739,10 @@
 
   .word-token {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 28px;
+    min-width: 24px;
     padding: var(--space-1) var(--space-2);
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
@@ -696,6 +759,7 @@
   /* --- 9:16 video stage and safe-zone overlay --------------------------- */
   .video-stage {
     position: relative;
+    isolation: isolate;
     width: 100%;
     max-width: var(--stage-max-width);
     aspect-ratio: var(--stage-aspect);
@@ -719,7 +783,7 @@
     width: 100%;
     height: 100%;
     pointer-events: none;
-    z-index: var(--z-sticky);
+    z-index: 1;
   }
 
   .sz-dead {
@@ -839,6 +903,7 @@
 
   .skeleton-line {
     width: 100%;
+    height: 16px;
     border-radius: var(--radius-xs);
   }
 

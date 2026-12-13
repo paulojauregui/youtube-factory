@@ -654,8 +654,9 @@ var wcagNavRoutes = []string{"review", "channels", "health", "analytics"}
 //   - The audit fails when any entry is absent or is not a <dialog>.
 var wcagRequiredDialogs = []string{"command-palette", "shortcut-dialog", "action-modal"}
 
-// wcagHtmxScript is the single script element base.html is allowed to load.
+// wcagHtmxScript and wcagTriageScript are the two embedded scripts base.html is allowed to load.
 const wcagHtmxScript = "/static/vendor/htmx-2.0.4.min.js"
+const wcagTriageScript = "/static/js/triage-keys.js"
 
 // landmarkAnchor records the anchor attributes the WCAG audit inspects.
 //
@@ -1042,21 +1043,29 @@ func auditRenderedBaseMarkup(t *testing.T, label, markup, activeNav string) {
 	}
 
 	htmxCount := 0
+	triageCount := 0
 	for _, s := range scripts {
-		if s.Src != wcagHtmxScript {
-			t.Errorf("%s: unexpected <script src=%q>; only %q is permitted", label, s.Src, wcagHtmxScript)
+		switch s.Src {
+		case wcagHtmxScript:
+			htmxCount++
+		case wcagTriageScript:
+			triageCount++
+		default:
+			t.Errorf("%s: unexpected <script src=%q>; only %q and %q are permitted", label, s.Src, wcagHtmxScript, wcagTriageScript)
 			continue
 		}
-		htmxCount++
 		if !s.Defer {
-			t.Errorf("%s: <script src=%q> must be deferred", label, wcagHtmxScript)
+			t.Errorf("%s: <script src=%q> must be deferred", label, s.Src)
 		}
 		if strings.TrimSpace(s.Text) != "" {
-			t.Errorf("%s: <script src=%q> must be empty, got %q", label, wcagHtmxScript, snippetAt(s.Text, 0))
+			t.Errorf("%s: <script src=%q> must be empty, got %q", label, s.Src, snippetAt(s.Text, 0))
 		}
 	}
 	if htmxCount != 1 {
 		t.Errorf("%s: <script src=%q defer> count = %d, want 1", label, wcagHtmxScript, htmxCount)
+	}
+	if triageCount != 1 {
+		t.Errorf("%s: <script src=%q defer> count = %d, want 1", label, wcagTriageScript, triageCount)
 	}
 }
 
@@ -1069,7 +1078,7 @@ func auditRenderedBaseMarkup(t *testing.T, label, markup, activeNav string) {
 //     "content".
 //   - base.html links tokens.css before components.css, exposes the skip link,
 //     header nav, main landmark, live regions and the three dialogs, and loads
-//     exactly the vendored htmx script.
+//     exactly the vendored htmx script and the embedded triage-keys script.
 //
 // Post-conditions:
 //   - Seven renderings (nil data, empty data, one per nav route and a child

@@ -36,7 +36,7 @@
 */}}
 
 {{define "inspector_panels"}}
-<div id="inspector-panels" class="pane-scroll pane-inspector" data-wf-id="{{.WorkflowID}}" data-run-state="{{.RunState}}" data-gate-stage="{{.GateStage}}" data-gate-version="{{.GateVersion}}" data-undo-window-sec="{{.UndoWindowSec}}">
+<div id="inspector-panels" class="min-w-0" data-wf-id="{{.WorkflowID}}" data-run-state="{{.RunState}}" data-gate-stage="{{.GateStage}}" data-gate-version="{{.GateVersion}}" data-undo-window-sec="{{.UndoWindowSec}}">
   {{if .ErrorCode}}
   <div class="state-banner state-banner--error" role="alert" aria-live="assertive">
     <span class="panel__title">{{.ErrorCode}}</span>
@@ -45,6 +45,8 @@
   {{end}}
   {{if .Feedback}}
   {{template "signal_feedback_toast" .Feedback}}
+  {{else}}
+  <div id="signal-feedback" class="min-w-0" role="status" aria-live="polite"></div>
   {{end}}
   {{template "pre_video_gate_panel" .}}
   {{template "scene_regen_drawer" .}}
@@ -94,7 +96,6 @@
       <input type="hidden" name="gate_version" value="{{.GateVersion}}">
       <button type="submit" class="btn btn--secondary btn--touch" data-signal="mark_manual_upload">
         Mark Manual Upload
-        <kbd class="kbd">m</kbd>
       </button>
     </form>
     {{end}}
@@ -132,9 +133,10 @@
     <h2 class="panel__title">Scene Regeneration</h2>
     <span class="telemetry-pill tnum" data-field="scene">scene {{.SelectedScene}} / {{.SceneCount}}</span>
     <span class="telemetry-pill tnum" data-field="stock-candidates">{{.StockCandidateCount}} stock</span>
+    <button type="button" class="btn btn--ghost" data-toggle="regen_drawer" aria-controls="scene-regen-drawer">Toggle <kbd class="kbd">r</kbd></button>
   </header>
 
-  <div class="card">
+  <div class="card drawer-body">
     <form class="min-w-0" method="post" action="{{.RegenSceneEndpoint}}" hx-post="{{.RegenSceneEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
       <input type="hidden" name="gate_version" value="{{.GateVersion}}">
 
@@ -223,7 +225,6 @@
       <textarea id="word-timings-json" name="word_timings_json" class="textarea mono-tnum" rows="6" spellcheck="false">{{.WordTimingsJSON}}</textarea>
       <button type="submit" class="btn btn--secondary btn--touch" data-signal="reburn_subtitles">
         Reburn Subtitles (Zero GPU)
-        <kbd class="kbd">s</kbd>
       </button>
     </form>
   </div>

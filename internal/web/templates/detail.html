@@ -16,8 +16,8 @@
 {{define "title"}}{{if .TopicTitle}}{{.TopicTitle}} -- {{end}}Short Inspector -- Shorts Factory Console{{end}}
 
 {{define "alerts"}}
-{{- if .ErrorCode}}
-<div class="state-banner state-banner--error" role="alert" aria-live="assertive">
+{{- if and .ErrorCode (ne .State "error")}}
+<div class="state-banner state-banner--error">
   <p class="panel__title mono-tnum">{{.ErrorCode}}</p>
   <p class="min-w-0">{{if .ErrorMessage}}{{.ErrorMessage}}{{else}}The inspector could not build this view.{{end}}</p>
 </div>
@@ -27,7 +27,7 @@
 {{define "content"}}{{template "detail_workspace" .}}{{end}}
 
 {{define "detail_workspace"}}
-<div id="detail-workspace" class="workspace-grid workspace-grid--three-pane" data-state="{{.State}}" data-wf-id="{{.WorkflowID}}" data-gate-stage="{{.GateStage}}" data-source="{{.Source}}" data-media-token-endpoint="{{.MediaTokenEndpoint}}">
+<div id="detail-workspace" class="workspace-grid workspace-grid--detail" data-state="{{.State}}" data-wf-id="{{.WorkflowID}}" data-gate-stage="{{.GateStage}}" data-source="{{.Source}}" data-media-token-endpoint="{{.MediaTokenEndpoint}}">
   {{- if eq .State "loading"}}
   {{template "detail_loading"}}
   {{- else if eq .State "error"}}
@@ -58,6 +58,7 @@
 
 {{define "detail_loading"}}
 <section class="pane-scroll" aria-busy="true" aria-live="polite" aria-label="Loading 9:16 Media Stage">
+  <h1 class="sr-only">Loading Short Inspector</h1>
   <div class="skeleton skeleton-stage"></div>
   <div class="skeleton skeleton-line"></div>
   <div class="skeleton skeleton-line skeleton-line--meta"></div>
@@ -80,11 +81,11 @@
 <section class="pane-scroll">
   <div class="state-empty">
     {{- if .NotFound}}
-    <h2 class="panel__title">Run Not Found</h2>
+    <h1 class="page-title">Run Not Found</h1>
     <p class="min-w-0">No workflow matches the requested identifier.</p>
     <a class="btn btn--secondary" href="/review">Back to /review</a>
     {{- else}}
-    <h2 class="panel__title">Awaiting Stage 4A Artifacts</h2>
+    <h1 class="page-title">Awaiting Stage 4A Artifacts</h1>
     {{- if .TopicTitle}}
     <p class="panel__title min-w-0">{{.TopicTitle}}</p>
     {{- end}}
@@ -99,7 +100,7 @@
 {{define "detail_error"}}
 <section class="pane-scroll">
   <div class="state-banner state-banner--error" role="alert" aria-live="assertive">
-    <h2 class="panel__title mono-tnum">{{if .ErrorCode}}{{.ErrorCode}}{{else}}RENDER_FAILURE{{end}}</h2>
+    <h1 class="page-title mono-tnum">{{if .ErrorCode}}{{.ErrorCode}}{{else}}RENDER_FAILURE{{end}}</h1>
     <p class="min-w-0">{{if .ErrorMessage}}{{.ErrorMessage}}{{else}}The inspector failed while building this view.{{end}}</p>
     <p class="telemetry-pill mono-tnum">{{if .WorkflowID}}{{.WorkflowID}}{{else}}no workflow{{end}}</p>
     <a class="btn btn--secondary" href="/review/{{.WorkflowID}}">Retry</a>
@@ -110,6 +111,7 @@
 {{define "detail_stage"}}
 <section class="pane-scroll" aria-label="9:16 Media Stage">
   <header class="panel__header min-w-0">
+    <h1 class="page-title min-w-0">{{if .TopicTitle}}{{.TopicTitle}}{{else}}Short Inspector{{end}}</h1>
     <a class="btn btn--ghost" href="/review">Back to /review</a>
     {{- if .PrevWorkflowID}}
     <a class="btn btn--ghost" href="/review/{{.PrevWorkflowID}}" rel="prev">Previous</a>
@@ -120,22 +122,22 @@
     {{template "status_badge" .StatusBadge}}
     {{template "status_badge" .ProvenanceBadge}}
   </header>
-  <ul class="telemetry-pill min-w-0">
-    <li class="tnum">Duration {{if .DurationFormatted}}{{.DurationFormatted}}{{else}}n/a{{end}}</li>
-    <li class="tnum">Size {{if .FinalSizeFormatted}}{{.FinalSizeFormatted}}{{else}}n/a{{end}}</li>
-    <li class="tnum">WER {{if .WERFormatted}}{{.WERFormatted}}{{else}}n/a{{end}}</li>
-    <li class="tnum">Window {{if .GPUWindowLabel}}{{.GPUWindowLabel}}{{else}}n/a{{end}}</li>
-    <li class="tnum">Quota {{.QuotaUsed}} / {{.QuotaLimit}}</li>
-    <li class="tnum">Now {{if .NowPT}}{{.NowPT}}{{else}}n/a{{end}}</li>
+  <ul class="telemetry-group min-w-0">
+    <li class="telemetry-pill tnum">Duration {{if .DurationFormatted}}{{.DurationFormatted}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">Size {{if .FinalSizeFormatted}}{{.FinalSizeFormatted}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">WER {{if .WERFormatted}}{{.WERFormatted}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">Window {{if .GPUWindowLabel}}{{.GPUWindowLabel}}{{else}}n/a{{end}}</li>
+    <li class="telemetry-pill tnum">Quota {{.QuotaUsed}} / {{.QuotaLimit}}</li>
+    <li class="telemetry-pill tnum">Now {{if .NowPT}}{{.NowPT}}{{else}}n/a{{end}}</li>
     {{- if .IsFragment}}
-    <li class="tnum">Fragment</li>
+    <li class="telemetry-pill tnum">Fragment</li>
     {{- end}}
-    <li class="min-w-0">
+    <li class="telemetry-pill tnum min-w-0">
       {{- if .ExpiryFrozen}}
       <span class="tnum">EXPIRY FROZEN</span>
       {{- else}}
       {{- if .ExpiringBadge}}
-      {{template "status_badge" .ExpiringBadge}}
+      <span class="telemetry-pill tnum">{{.ExpiringBadge}}</span>
       {{- end}}
       {{- if .IsExpiringSoon}}
       <span class="tnum">{{if .TimeoutActionHint}}{{.TimeoutActionHint}}{{else}}Act before the media token lapses.{{end}}</span>
@@ -151,8 +153,8 @@
   <audio controls preload="metadata" src="{{.NarrationAudioURL}}" aria-label="Narration audio"></audio>
   {{- end}}
   <div class="panel__header" role="group" aria-label="Stage transport controls">
-    <button type="button" class="btn btn--secondary" aria-pressed="{{if .SafeZone.Visible}}true{{else}}false{{end}}">{{.SafeZone.Label}} <kbd class="kbd">s</kbd></button>
-    <button type="button" class="btn btn--secondary" aria-pressed="{{if ne .AudioMode "final_mix"}}true{{else}}false{{end}}">{{.AudioModeLabel}} <kbd class="kbd">m</kbd></button>
+    <button type="button" class="btn btn--secondary" data-toggle="safe_zone" aria-pressed="{{if .SafeZone.Visible}}true{{else}}false{{end}}"><span data-toggle-label="safe_zone">{{.SafeZone.Label}}</span> <kbd class="kbd">s</kbd></button>
+    <button type="button" class="btn btn--secondary" data-toggle="audio_mode" aria-pressed="{{if ne .AudioMode "final_mix"}}true{{else}}false{{end}}"><span data-toggle-label="audio_mode">{{.AudioModeLabel}}</span> <kbd class="kbd">m</kbd></button>
     <span class="telemetry-pill tnum">{{if .WordTimingsAvailable}}Word sync ready{{else}}Word sync unavailable{{end}}</span>
     {{- if and .HasKeyframes .ContactSheetURL}}
     <a class="btn btn--ghost" href="{{.ContactSheetURL}}">Contact sheet</a>
@@ -162,7 +164,7 @@
   <figure class="panel min-w-0">
     <svg viewBox="{{.AudioEnvelope.ViewBox}}" role="img" aria-label="Audio loudness and ducking envelope">
       {{- range .AudioEnvelope.NarrationBars}}
-      <rect x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}"></rect>
+      <rect class="audio-envelope-bar" x="{{.X}}" y="{{.Y}}" width="{{.Width}}" height="{{.Height}}"></rect>
       {{- end}}
       {{- if .AudioEnvelope.DuckingPoints}}
       <polyline points="{{.AudioEnvelope.DuckingPoints}}" fill="none" stroke="currentColor"></polyline>
@@ -242,7 +244,7 @@
     <p class="state-empty">No scene breakdown has been published for this run.</p>
     {{- end}}
     {{- range .Scenes}}
-    <article class="card min-w-0"{{if .Selected}} aria-current="true"{{end}}>
+    <article class="card min-w-0" data-scene-number="{{.Number}}" data-start-sec="{{.StartSec}}"{{if .Selected}} aria-current="true"{{end}}>
       <div class="panel__header min-w-0">
         <h3 class="panel__title">Scene {{.Number}}</h3>
         <span class="telemetry-pill tnum">{{.StartFormatted}} + {{.DurationFormatted}} ({{.DurationSec}}s)</span>
@@ -261,40 +263,15 @@
       <span class="telemetry-pill mono-tnum">active {{.ActiveVersion}}</span>
       {{- end}}
       {{- range .VersionPills}}
-      {{template "status_badge" .}}
+      <span class="telemetry-pill mono-tnum">{{.}}</span>
       {{- end}}
     </article>
     {{- end}}
   </section>
+  {{template "inspector_panels" .Panels}}
   {{- if not .IsReadOnly}}
-  <section class="panel">
-    <div class="panel__header">
-      <h2 class="panel__title">Triage Actions</h2>
-    </div>
+  <section class="panel" aria-label="Manual Export">
     <div class="card min-w-0">
-      <form method="post" action="{{.ApproveEndpoint}}">
-        <input type="hidden" name="wf_id" value="{{.WorkflowID}}">
-        <input type="hidden" name="gate_stage" value="{{.GateStage}}">
-        <button type="submit" class="btn btn--approve btn--touch">{{if .ApproveLabel}}{{.ApproveLabel}}{{else}}Approve{{end}}</button>
-      </form>
-      <form method="post" action="{{.RejectEndpoint}}">
-        <input type="hidden" name="wf_id" value="{{.WorkflowID}}">
-        <input type="hidden" name="gate_stage" value="{{.GateStage}}">
-        <fieldset class="card min-w-0">
-          <legend>Rejection reason</legend>
-          {{- range .ReasonCodes}}
-          <label class="min-w-0">
-            <input type="radio" name="reason_code" value="{{.Code}}" required>
-            <span class="mono-tnum">{{.Code}}</span>
-            <span class="min-w-0">{{.Label}}</span>
-            <span class="min-w-0">{{.Description}}</span>
-          </label>
-          {{- end}}
-        </fieldset>
-        <label for="reject-notes">Reviewer notes</label>
-        <textarea id="reject-notes" name="notes" class="textarea" rows="3" placeholder="Optional notes for the operator log"></textarea>
-        <button type="submit" class="btn btn--danger btn--touch">Reject</button>
-      </form>
       <button type="button" class="btn btn--secondary" data-dialog-target="manual-export-dialog">Manual Studio Export</button>
     </div>
   </section>
@@ -305,8 +282,8 @@
 {{define "detail_mobile_thumbbar"}}
 {{- if not .IsReadOnly}}
 <div class="mobile-thumbbar" aria-label="Mobile Triage Actions">
-  <a class="btn btn--danger btn--touch" href="{{.RejectEndpoint}}" data-action="reject">Reject</a>
-  <a class="btn btn--approve btn--touch" href="{{.ApproveEndpoint}}" data-action="approve">{{if .ApproveLabel}}{{.ApproveLabel}}{{else}}Approve{{end}}</a>
+  <button type="button" class="btn btn--danger btn--touch" data-action="reject">Reject</button>
+  <button type="button" class="btn btn--approve btn--touch" data-action="approve">{{if .ApproveLabel}}{{.ApproveLabel}}{{else}}Approve{{end}}</button>
 </div>
 {{- end}}
 {{end}}

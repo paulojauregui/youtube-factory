@@ -90,7 +90,7 @@ func NewDetailHandler(cfg DetailHandlerConfig) (*DetailHandler, error) {
 		return nil, fmt.Errorf("web: load template fs: %w", err)
 	}
 
-	tmpl, err := template.ParseFS(tmplFS, "base.html", "detail.html")
+	tmpl, err := template.ParseFS(tmplFS, "base.html", "detail.html", "inspector_panels.html")
 	if err != nil {
 		return nil, fmt.Errorf("web: parse detail templates: %w", err)
 	}

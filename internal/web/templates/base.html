@@ -24,9 +24,10 @@
       (approved, pending, generating, quota, degraded, failed) plus an
       optional Label override.
     - /static/css/tokens.css is linked before /static/css/components.css, and
-      /static/vendor/htmx-2.0.4.min.js is the embedded, same-origin bundle
-      pinned by web.HTMXAssetPath; the response also carries
-      web.StrictCSPHeader, which allows only same-origin script and style.
+      /static/vendor/htmx-2.0.4.min.js together with /static/js/triage-keys.js
+      are the embedded, deferred, same-origin scripts pinned by
+      web.HTMXAssetPath; the response also carries web.StrictCSPHeader, which
+      allows only same-origin script and style.
     - The document contains no author-supplied inline script, inline style
       attribute, external origin, or raw colour literal, and dialog open and
       close behaviour is wired by the progressive-enhancement layer through
@@ -69,6 +70,7 @@
     <link rel="stylesheet" href="/static/css/tokens.css">
     <link rel="stylesheet" href="/static/css/components.css">
     <script src="/static/vendor/htmx-2.0.4.min.js" defer></script>
+    <script src="/static/js/triage-keys.js" defer></script>
     {{block "head" .}}{{end}}
   </head>
   <body class="app-shell">

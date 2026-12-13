@@ -151,7 +151,7 @@ type DetailSceneView struct {
 	Number                            int
 	Selected                          bool
 	Narration, VisualPrompt           string
-	DurationSec                       int
+	StartSec, DurationSec             int
 	StartFormatted, DurationFormatted string
 	KeyframeURL, ActiveVersion        string
 	VersionPills                      []string
@@ -209,6 +209,7 @@ type DetailPageData struct {
 	Scenes         []DetailSceneView
 	SelectedScene  *DetailSceneView
 	ReasonCodes    []ReasonCodeOption
+	Panels         InspectorPanelsData
 
 	ApproveEndpoint, ApproveLabel string
 	RejectEndpoint, RegenEndpoint string
@@ -250,7 +251,7 @@ func NextSafeZoneMode(mode SafeZoneMode) SafeZoneMode {
 
 // BuildSafeZoneOverlay projects the overlay frame geometry for a display mode.
 // Pre-conditions: mode is a declared SafeZoneMode constant.
-// Post-conditions: ViewBox, FrameWidth and FrameHeight always mirror composite; every mode carries a non-empty Label; SafeZoneModeOff stays hidden with no rects; the other modes are visible with the four chrome dead zones and the two safe guides.
+// Post-conditions: ViewBox, FrameWidth and FrameHeight always mirror composite; every mode carries a non-empty Label and populates the four chrome dead zones plus the two safe guides, so client-side toggling always has the complete 1080x1920 geometry; SafeZoneModeOff keeps Visible and WordSyncFocus false.
 func BuildSafeZoneOverlay(mode SafeZoneMode) SafeZoneOverlay {
 	overlay := SafeZoneOverlay{
 		Mode:        mode,
@@ -261,7 +262,6 @@ func BuildSafeZoneOverlay(mode SafeZoneMode) SafeZoneOverlay {
 	switch mode {
 	case SafeZoneModeOff:
 		overlay.Label = "Safe-Zone: Off"
-		return overlay
 	case SafeZoneModeDeadZones:
 		overlay.Label = "Safe-Zone: HUD Dead Zones"
 		overlay.Visible = true
@@ -491,7 +491,7 @@ func BuildDetailPageData(snapshot DetailSnapshot, query DetailQuery, token Media
 	missingTimings := gateStage == "final" && !snapshot.WordTimingsAvailable
 	isDegraded := provDegraded || degraded != "" || missingTimings
 
-	provBadgeState := "nominal"
+	provBadgeState := "approved"
 	if provDegraded {
 		provBadgeState = "degraded"
 	} else if prov == "pending" {
@@ -612,6 +612,35 @@ func BuildDetailPageData(snapshot DetailSnapshot, query DetailQuery, token Media
 	data.Scenes, data.SelectedScene, data.DurationFormatted = buildDetailScenes(
 		wfID, snapshot.Script, snapshot.Run.ActiveSceneVersions, token.Token, query.SelectedScene, isDegraded)
 
+	selectedSceneNum := 1
+	if data.SelectedScene != nil && data.SelectedScene.Number > 0 {
+		selectedSceneNum = data.SelectedScene.Number
+	}
+	data.Panels = InspectorPanelsData{
+		WorkflowID:          wfID,
+		ChannelSlug:         snapshot.Channel.Slug,
+		RunState:            snapshot.Run.State,
+		GateStage:           gateStage,
+		GateVersion:         snapshot.Run.GateVersion,
+		IsReadOnly:          data.IsReadOnly,
+		UndoWindowSec:       DefaultUndoWindowSec,
+		SelectedScene:       selectedSceneNum,
+		SceneCount:          len(data.Scenes),
+		Scenes:              data.Scenes,
+		StockCandidateCount: MaxStockCandidateIndex,
+		RegenScopes:         BuildRegenScopeOptions(snapshot.Run.State),
+		ReasonCodes:         data.ReasonCodes,
+		ASSTape:             BuildASSTapeView(nil, 0, data.IsReadOnly),
+	}
+	if wfID != "" {
+		data.Panels.ApproveScriptEndpoint = "/api/runs/" + wfID + "/approve-script"
+		data.Panels.ApprovePublishEndpoint = "/api/runs/" + wfID + "/approve-publish"
+		data.Panels.RejectEndpoint = data.RejectEndpoint
+		data.Panels.RegenSceneEndpoint = "/api/runs/" + wfID + "/regen-scene"
+		data.Panels.ReburnSubtitlesEndpoint = "/api/runs/" + wfID + "/reburn-subtitles"
+		data.Panels.MarkManualUploadEndpoint = data.ManualUploadEndpoint
+	}
+
 	return data
 }
 
@@ -687,6 +716,7 @@ func buildDetailScenes(wfID string, sc *script.ShortScript, rawVersions json.Raw
 			Number:            s.SceneNumber,
 			Narration:         s.Narration,
 			VisualPrompt:      s.VisualPrompt,
+			StartSec:          totalSec,
 			DurationSec:       s.DurationSec,
 			StartFormatted:    formatMMSS(totalSec),
 			DurationFormatted: formatMMSS(s.DurationSec),
