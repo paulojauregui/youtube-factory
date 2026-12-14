@@ -47,6 +47,20 @@ from yt_image.thumbnail import (
     render_thumbnail_bytes,
 )
 
+
+def resolve_hf_cache_dir(hf_home: str) -> str:
+    """Resolve the Hugging Face Hub cache directory inside ``hf_home``.
+
+    Pre-conditions: ``hf_home`` is a non-empty filesystem path.
+    Post-conditions: returns ``<hf_home>/hub`` when that subdirectory exists,
+        otherwise returns ``hf_home`` verbatim.
+    """
+    hub_dir = os.path.join(hf_home, "hub")
+    if os.path.isdir(hub_dir):
+        return hub_dir
+    return hf_home
+
+
 EXIT_OK: int = 0
 EXIT_DATA_ERROR: int = 65
 EXIT_UNAVAILABLE: int = 69
@@ -855,7 +869,12 @@ class FluxDiffusersBackend:
             ImageTransientError when no compatible class is exported.
         """
         if self._spec.model_tier is ImageBackendKind.FLUX2_KLEIN:
-            candidates: tuple[str, ...] = ("Flux2Pipeline", "FluxPipeline", "DiffusionPipeline")
+            candidates: tuple[str, ...] = (
+                "Flux2KleinPipeline",
+                "Flux2Pipeline",
+                "FluxPipeline",
+                "DiffusionPipeline",
+            )
         else:
             candidates = ("FluxPipeline", "DiffusionPipeline")
         for name in candidates:
@@ -898,7 +917,7 @@ class FluxDiffusersBackend:
                 self.model_id,
                 torch_dtype=torch.bfloat16,
                 local_files_only=self._env_cfg.hf_hub_offline,
-                cache_dir=self._env_cfg.hf_home,
+                cache_dir=resolve_hf_cache_dir(self._env_cfg.hf_home),
             )
             if torch.cuda.is_available():
                 pipeline = pipeline.to("cuda")
