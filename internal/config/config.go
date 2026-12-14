@@ -949,17 +949,67 @@ func (w GPUWindowConfig) validate() error {
 	return errors.Join(errs...)
 }
 
-// validate checks the B-Roll credential contract without echoing values.
+// Enabled reports whether at least one external stock B-roll provider key is configured.
+//
+// Pre-conditions: none.
+// Post-conditions: returns true iff PexelsAPIKey or PixabayAPIKey is non-blank.
+func (b BRollConfig) Enabled() bool {
+	return strings.TrimSpace(b.PexelsAPIKey) != "" || strings.TrimSpace(b.PixabayAPIKey) != ""
+}
+
+// validate checks the optional B-Roll credential contract without echoing values.
+// Zero, one, or both stock provider keys may be configured; whitespace-only values
+// and control characters are rejected.
 func (b BRollConfig) validate() error {
 	var errs []error
-	errs = append(errs, requireNonEmpty(b.PexelsAPIKey, envPexelsAPIKey))
-	errs = append(errs, requireNonEmpty(b.PixabayAPIKey, envPixabayAPIKey))
+	if b.PexelsAPIKey != "" && strings.TrimSpace(b.PexelsAPIKey) == "" {
+		errs = append(errs, cfgErrf("%s must not be whitespace-only", envPexelsAPIKey))
+	} else if strings.ContainsAny(b.PexelsAPIKey, "\r\n\x00") {
+		errs = append(errs, cfgErrf("%s must not contain CR, LF or NUL", envPexelsAPIKey))
+	}
+	if b.PixabayAPIKey != "" && strings.TrimSpace(b.PixabayAPIKey) == "" {
+		errs = append(errs, cfgErrf("%s must not be whitespace-only", envPixabayAPIKey))
+	} else if strings.ContainsAny(b.PixabayAPIKey, "\r\n\x00") {
+		errs = append(errs, cfgErrf("%s must not contain CR, LF or NUL", envPixabayAPIKey))
+	}
 	return errors.Join(errs...)
 }
 
-// validate checks the Telegram gate contract without echoing values.
+// Enabled reports whether Telegram review notifications and webhooks are configured.
+//
+// Pre-conditions: none.
+// Post-conditions: returns true iff BotToken or ChatID is non-blank.
+func (t TelegramConfig) Enabled() bool {
+	return strings.TrimSpace(t.BotToken) != "" || strings.TrimSpace(t.ChatID) != ""
+}
+
+// validate checks the optional Telegram gate contract without echoing values.
+// When BotToken and ChatID are both empty, Telegram integration is cleanly disabled
+// (Dashboard-Only mode); if WebhookSecret is provided anyway, its minimum length
+// is still enforced. When either BotToken or ChatID is set, all three Telegram
+// fields are required so partial configurations fail fast.
 func (t TelegramConfig) validate() error {
 	var errs []error
+	if t.BotToken != "" && strings.TrimSpace(t.BotToken) == "" {
+		errs = append(errs, cfgErrf("%s must not be whitespace-only", envTelegramBotToken))
+	}
+	if t.ChatID != "" && strings.TrimSpace(t.ChatID) == "" {
+		errs = append(errs, cfgErrf("%s must not be whitespace-only", envTelegramChatID))
+	}
+	if t.WebhookSecret != "" && strings.TrimSpace(t.WebhookSecret) == "" {
+		errs = append(errs, cfgErrf("%s must not be whitespace-only", envTelegramWebhookScret))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	if !t.Enabled() {
+		if strings.TrimSpace(t.WebhookSecret) != "" && len(t.WebhookSecret) < minWebhookSecretLen {
+			return cfgErrf("%s must be at least %d characters (got %d)", envTelegramWebhookScret, minWebhookSecretLen, len(t.WebhookSecret))
+		}
+		return nil
+	}
+
 	errs = append(errs, requireNonEmpty(t.BotToken, envTelegramBotToken))
 	errs = append(errs, requireTrimmed(t.ChatID, envTelegramChatID))
 	if strings.TrimSpace(t.WebhookSecret) == "" {

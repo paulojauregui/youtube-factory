@@ -273,11 +273,21 @@ func TestLoadFromValidationErrors(t *testing.T) {
 		{"gpu executor unknown", false, func(e map[string]string) { e["GPU_EXECUTOR"] = "nomad" }, "GPU_EXECUTOR"},
 		{"ai models host dir relative", false, func(e map[string]string) { e["AI_MODELS_HOST_DIR"] = "var/lib/ai-models" }, "AI_MODELS_HOST_DIR must be a non-empty absolute path"},
 		{"max concurrent activities two", false, func(e map[string]string) { e["MAX_CONCURRENT_ACTIVITIES"] = "2" }, "MAX_CONCURRENT_ACTIVITIES must be exactly 1"},
-		{"pexels key missing", false, func(e map[string]string) { delete(e, "PEXELS_API_KEY") }, "PEXELS_API_KEY is required"},
-		{"pixabay key missing", false, func(e map[string]string) { delete(e, "PIXABAY_API_KEY") }, "PIXABAY_API_KEY is required"},
-		{"telegram bot token missing", false, func(e map[string]string) { delete(e, "TELEGRAM_BOT_TOKEN") }, "TELEGRAM_BOT_TOKEN is required"},
-		{"telegram chat id missing", false, func(e map[string]string) { delete(e, "TELEGRAM_CHAT_ID") }, "TELEGRAM_CHAT_ID is required"},
-		{"telegram webhook secret missing", false, func(e map[string]string) { delete(e, "TELEGRAM_WEBHOOK_SECRET") }, "TELEGRAM_WEBHOOK_SECRET is required"},
+		{"pexels key omitted optional", true, func(e map[string]string) { delete(e, "PEXELS_API_KEY") }, ""},
+		{"pixabay key omitted optional", true, func(e map[string]string) { delete(e, "PIXABAY_API_KEY") }, ""},
+		{"both broll keys omitted optional", true, func(e map[string]string) {
+			delete(e, "PEXELS_API_KEY")
+			delete(e, "PIXABAY_API_KEY")
+		}, ""},
+		{"pexels key whitespace rejected", false, func(e map[string]string) { e["PEXELS_API_KEY"] = "   " }, "PEXELS_API_KEY must not be whitespace-only"},
+		{"all telegram keys omitted optional", true, func(e map[string]string) {
+			delete(e, "TELEGRAM_BOT_TOKEN")
+			delete(e, "TELEGRAM_CHAT_ID")
+			delete(e, "TELEGRAM_WEBHOOK_SECRET")
+		}, ""},
+		{"partial telegram bot token missing", false, func(e map[string]string) { delete(e, "TELEGRAM_BOT_TOKEN") }, "TELEGRAM_BOT_TOKEN is required"},
+		{"partial telegram chat id missing", false, func(e map[string]string) { delete(e, "TELEGRAM_CHAT_ID") }, "TELEGRAM_CHAT_ID is required"},
+		{"partial telegram webhook secret missing", false, func(e map[string]string) { delete(e, "TELEGRAM_WEBHOOK_SECRET") }, "TELEGRAM_WEBHOOK_SECRET is required"},
 		{"telegram webhook secret short", false, func(e map[string]string) { e["TELEGRAM_WEBHOOK_SECRET"] = "1234567890abcde" }, "TELEGRAM_WEBHOOK_SECRET must be at least 16 characters"},
 		{"youtube quota below upload cost", false, func(e map[string]string) { e["YOUTUBE_DAILY_QUOTA_LIMIT"] = "1000" }, "YOUTUBE_DAILY_QUOTA_LIMIT"},
 		{"oauth key not base64", false, func(e map[string]string) { e["OAUTH_TOKEN_ENCRYPTION_KEY"] = "not-valid-base64!!" }, "OAUTH_TOKEN_ENCRYPTION_KEY must be standard base64"},
