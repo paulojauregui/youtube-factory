@@ -87,9 +87,9 @@ const (
 	DefaultImageVideo   = "ghcr.io/paulojauregui/youtube-factory-ml-video:latest"
 
 	// Default ML stage execution timeouts (seconds).
-	DefaultTTSTimeoutSec     = 180
-	DefaultAlignerTimeoutSec = 120
-	DefaultImageTimeoutSec   = 300
+	DefaultTTSTimeoutSec     = 600
+	DefaultAlignerTimeoutSec = 300
+	DefaultImageTimeoutSec   = 600
 	DefaultVideoTimeoutSec   = 900
 )
 

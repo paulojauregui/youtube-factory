@@ -136,7 +136,7 @@ func (r *shortRunner) runPreProd(ctx workflow.Context) error {
 	var narrOut SynthesizeNarrationOutput
 	narrIn := SynthesizeNarrationInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, ScriptS3Key: r.scriptKey,
 		VoicePreset: r.in.Channel.VoicePreset, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 180*time.Second, 30*time.Second, 2,
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
 		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.SynthesizeNarrationActivity, narrIn).Get(ctx, &narrOut); err != nil {
 		return err
 	}
@@ -146,7 +146,7 @@ func (r *shortRunner) runPreProd(ctx workflow.Context) error {
 	var subOut AlignSubtitlesOutput
 	subIn := AlignSubtitlesInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, AudioS3Key: r.narrationKey,
 		ScriptS3Key: r.scriptKey, SentenceTimingsS3Key: r.sentenceTimingsKey, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 120*time.Second, 0, 2,
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 5*time.Minute, 90*time.Second, 2,
 		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.AlignSubtitlesActivity, subIn).Get(ctx, &subOut); err != nil {
 		return err
 	}
@@ -163,7 +163,7 @@ func (r *shortRunner) runPreProd(ctx workflow.Context) error {
 	var kfOut GenerateKeyframesOutput
 	kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: 1, ScriptS3Key: r.scriptKey, SceneVersions: sceneVers,
 		SceneNumbers: sceneNums, ThumbnailVersion: 1, RenderThumbnail: true, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 300*time.Second, 30*time.Second, 2,
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
 		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
 		return err
 	}
@@ -194,7 +194,7 @@ func (r *shortRunner) regenerateKeyframes(ctx workflow.Context, sceneNum int, pr
 	kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: st.KeyframeVersion, ScriptS3Key: r.scriptKey,
 		SceneVersions: map[int]int{sceneNum: st.KeyframeVersion}, SceneNumbers: []int{sceneNum},
 		ThumbnailVersion: st.KeyframeVersion, RenderThumbnail: false, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 300*time.Second, 30*time.Second, 2,
+	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
 		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
 		return err
 	}
