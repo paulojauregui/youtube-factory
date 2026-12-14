@@ -51,6 +51,7 @@ RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio)==' > /constraints.txt
 
 ENV HF_HOME=/models \
     HF_HUB_OFFLINE=1 \
+    TORCH_HOME=/tmp/torch \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 

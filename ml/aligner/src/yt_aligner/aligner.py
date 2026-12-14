@@ -24,10 +24,11 @@ from __future__ import annotations
 import math
 import re
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 import numpy as np
 import soundfile
@@ -937,17 +938,51 @@ class WhisperXForcedAligner:
             ) from exc
 
 
-from yt_aligner.pipeline import (  # noqa: E402, I001
-    AlignerPipeline as AlignerPipeline,
-    Boto3S3ArtifactStore as Boto3S3ArtifactStore,
-    S3ArtifactStore as S3ArtifactStore,
-    emit_progress as emit_progress,
-    main as main,
-    run_from_env as run_from_env,
-)
-from yt_aligner.reconcile import (  # noqa: E402
-    reconcile_lexical_timings as reconcile_lexical_timings,
+if TYPE_CHECKING:
+    from yt_aligner.pipeline import (  # noqa: I001
+        AlignerPipeline as AlignerPipeline,
+        Boto3S3ArtifactStore as Boto3S3ArtifactStore,
+        S3ArtifactStore as S3ArtifactStore,
+        emit_progress as emit_progress,
+        main as main,
+        run_from_env as run_from_env,
+    )
+    from yt_aligner.reconcile import (
+        reconcile_lexical_timings as reconcile_lexical_timings,
+    )
+
+_LAZY_PIPELINE_EXPORTS: frozenset[str] = frozenset(
+    {
+        "AlignerPipeline",
+        "Boto3S3ArtifactStore",
+        "S3ArtifactStore",
+        "emit_progress",
+        "main",
+        "run_from_env",
+    }
 )
 
+
+def __getattr__(name: str) -> Any:
+    """Lazily re-export pipeline and reconcile symbols without circular imports.
+
+    Pre-conditions: ``name`` is an attribute lookup on ``yt_aligner.aligner``.
+    Post-conditions: resolves re-exported pipeline/reconcile symbols after module
+        initialisation completes, or raises ``AttributeError``.
+    """
+    if name in _LAZY_PIPELINE_EXPORTS:
+        import yt_aligner.pipeline as pipeline_mod
+
+        return getattr(pipeline_mod, name)
+    if name == "reconcile_lexical_timings":
+        import yt_aligner.reconcile as reconcile_mod
+
+        return reconcile_mod.reconcile_lexical_timings
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.modules.setdefault("yt_aligner.aligner", sys.modules[__name__])
+    from yt_aligner.pipeline import main as _cli_main
+
+    raise SystemExit(_cli_main())

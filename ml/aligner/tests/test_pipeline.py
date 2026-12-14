@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -198,3 +201,34 @@ def test_run_from_env_exit_codes(tmp_path: Path) -> None:
     missing_store = _FakeS3Store()
     _seed(missing_store, tmp_path, spec)
     assert run(missing_store, {}) == EXIT_UNAVAILABLE
+
+
+
+def test_module_entrypoint_no_circular_import() -> None:
+    """Verify python3 -m yt_aligner.aligner and direct pipeline import succeed cleanly.
+
+    Pre-conditions: src/yt_aligner is importable under current interpreter sys.executable.
+    Post-conditions: subprocess -m execution exits with EXIT_UNAVAILABLE (69) without a
+        Traceback/ImportError, and importing yt_aligner.pipeline in a fresh interpreter succeeds.
+    """
+    src_root = str(Path(__file__).resolve().parents[1] / "src")
+    sub_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": src_root}
+    proc = subprocess.run(
+        [sys.executable, "-m", "yt_aligner.aligner"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert proc.returncode == EXIT_UNAVAILABLE
+
+    pipe_proc = subprocess.run(
+        [sys.executable, "-c", "import yt_aligner.pipeline; print('OK')"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pipe_proc.returncode == 0, pipe_proc.stderr
+    assert pipe_proc.stdout.strip() == "OK"
