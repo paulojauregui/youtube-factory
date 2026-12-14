@@ -667,12 +667,15 @@ func (a *CPUActivities) FetchFallbackBRollActivity(ctx context.Context, in Fetch
 	if !isNilDependency(a.music) {
 		sel, err := a.music.SelectForChannel(in.Channel, in.WorkflowID)
 		if err != nil {
-			return FetchFallbackBRollOutput{}, fmt.Errorf("workflows: select background music for %q: %w", in.WorkflowID, err)
-		}
-		track := sel.Track
-		if track.S3Key != "" || track.FilePath != "" {
-			out.BGMTrack = &track
-			out.BGMS3Key = track.S3Key
+			if !errors.Is(err, broll.ErrNoMusicTracks) {
+				return FetchFallbackBRollOutput{}, fmt.Errorf("workflows: select background music for %q: %w", in.WorkflowID, err)
+			}
+		} else {
+			track := sel.Track
+			if track.S3Key != "" || track.FilePath != "" {
+				out.BGMTrack = &track
+				out.BGMS3Key = track.S3Key
+			}
 		}
 	}
 	return out, nil
