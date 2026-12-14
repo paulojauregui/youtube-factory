@@ -374,7 +374,6 @@ type gpuTTSStageSpec struct {
 	RunID       string             `json:"run_id"`
 	Stage       string             `json:"stage"`
 	Attempt     int                `json:"attempt"`
-	Version     int                `json:"version"`
 	ModelTier   string             `json:"model_tier,omitempty"`
 	VoicePreset string             `json:"voice_preset,omitempty"`
 	Seed        int64              `json:"seed"`
@@ -465,7 +464,6 @@ func (a *GPUActivities) SynthesizeNarrationActivity(ctx context.Context, in Synt
 		RunID:       in.WorkflowID,
 		Stage:       gpuStageTTS,
 		Attempt:     attempt,
-		Version:     version,
 		ModelTier:   strings.TrimSpace(in.ModelTier),
 		VoicePreset: strings.TrimSpace(in.VoicePreset),
 		Seed:        in.Seed,
@@ -691,17 +689,15 @@ type gpuImageStageOutputs struct {
 // style anchor and no S3 access key, secret, session token or API key is ever
 // serialized into this document.
 type gpuImageStageSpec struct {
-	RunID            string               `json:"run_id"`
-	Stage            string               `json:"stage"`
-	Attempt          int                  `json:"attempt"`
-	SceneNumbers     []int                `json:"scene_numbers"`
-	SceneVersions    map[int]int          `json:"scene_versions"`
-	RenderThumbnail  bool                 `json:"render_thumbnail"`
-	ThumbnailVersion int                  `json:"thumbnail_version,omitempty"`
-	Seed             int64                `json:"seed"`
-	BrandTokens      config.BrandTokens   `json:"brand_tokens"`
-	Inputs           gpuImageStageInputs  `json:"inputs"`
-	Outputs          gpuImageStageOutputs `json:"outputs"`
+	RunID           string               `json:"run_id"`
+	Stage           string               `json:"stage"`
+	Attempt         int                  `json:"attempt"`
+	SceneNumbers    []int                `json:"scene_numbers"`
+	RenderThumbnail bool                 `json:"render_thumbnail"`
+	Seed            int64                `json:"seed"`
+	BrandTokens     config.BrandTokens   `json:"brand_tokens"`
+	Inputs          gpuImageStageInputs  `json:"inputs"`
+	Outputs         gpuImageStageOutputs `json:"outputs"`
 }
 
 // GenerateKeyframesInput requests per-scene keyframe stills and optionally the
@@ -779,15 +775,10 @@ func (a *GPUActivities) GenerateKeyframesActivity(ctx context.Context, in Genera
 		}
 		keyframeKeys[scene] = key
 	}
-	thumbnailVersion := 0
-	thumbnailKey := ""
-	if in.RenderThumbnail {
-		thumbnailVersion = gpuVersionOrDefault(in.ThumbnailVersion)
-		key, keyErr := s3store.ThumbnailKey(in.WorkflowID, thumbnailVersion)
-		if keyErr != nil {
-			return GenerateKeyframesOutput{}, fmt.Errorf("%w: thumbnail key for %q v%d: %s", ErrInvalidInput, in.WorkflowID, thumbnailVersion, keyErr)
-		}
-		thumbnailKey = key
+	thumbnailVersion := gpuVersionOrDefault(in.ThumbnailVersion)
+	thumbnailKey, keyErr := s3store.ThumbnailKey(in.WorkflowID, thumbnailVersion)
+	if keyErr != nil {
+		return GenerateKeyframesOutput{}, fmt.Errorf("%w: thumbnail key for %q v%d: %s", ErrInvalidInput, in.WorkflowID, thumbnailVersion, keyErr)
 	}
 	specKey, err := s3store.StageSpecKey(in.WorkflowID, gpuStageImage, attempt)
 	if err != nil {
@@ -799,16 +790,14 @@ func (a *GPUActivities) GenerateKeyframesActivity(ctx context.Context, in Genera
 	}
 
 	spec := gpuImageStageSpec{
-		RunID:            in.WorkflowID,
-		Stage:            gpuStageImage,
-		Attempt:          attempt,
-		SceneNumbers:     scenes,
-		SceneVersions:    versions,
-		RenderThumbnail:  in.RenderThumbnail,
-		ThumbnailVersion: thumbnailVersion,
-		Seed:             in.Seed,
-		BrandTokens:      in.BrandTokens,
-		Inputs:           gpuImageStageInputs{ScriptS3Key: in.ScriptS3Key},
+		RunID:           in.WorkflowID,
+		Stage:           gpuStageImage,
+		Attempt:         attempt,
+		SceneNumbers:    scenes,
+		RenderThumbnail: in.RenderThumbnail,
+		Seed:            in.Seed,
+		BrandTokens:     in.BrandTokens,
+		Inputs:          gpuImageStageInputs{ScriptS3Key: in.ScriptS3Key},
 		Outputs: gpuImageStageOutputs{
 			KeyframeS3Keys: keyframeKeys,
 			ThumbnailS3Key: thumbnailKey,
