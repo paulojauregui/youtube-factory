@@ -332,14 +332,15 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		brollFetcher = broll.NewNoopFetcher()
 	}
 
-	var musicSel *broll.MusicSelector
+	var musicPicker workflows.MusicPicker
 	if poolDir := strings.TrimSpace(os.Getenv(EnvMusicPoolDir)); poolDir != "" {
-		musicSel, err = broll.LoadMusicPoolFromDir(poolDir)
+		musicSel, mErr := broll.LoadMusicPoolFromDir(poolDir)
+		if mErr != nil {
+			return fmt.Errorf("cpu-worker: init music selector: %w", mErr)
+		}
+		musicPicker = musicSel
 	} else {
-		musicSel, err = broll.NewMusicSelector(nil)
-	}
-	if err != nil {
-		return fmt.Errorf("cpu-worker: init music selector: %w", err)
+		logger.Info("music pool directory not configured; operating in narration-only audio mode")
 	}
 
 	compositor, err := composite.NewCompositor()
@@ -382,7 +383,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 
 	cpuActs, err := workflows.NewCPUActivities(workflows.CPUActivitiesConfig{
 		Repo: store, Store: s3Client, Discoverer: discoverer, Generator: generator,
-		BRoll: brollFetcher, Music: musicSel, Compositor: compositor, Notifier: notifier,
+		BRoll: brollFetcher, Music: musicPicker, Compositor: compositor, Notifier: notifier,
 		Quota: quotaGuard, Uploader: uploader,
 		LUTDir:   envOrDefault(EnvLUTDir, DefaultLUTDir),
 		FontsDir: envOrDefault(EnvFontsDir, DefaultFontsDir),
