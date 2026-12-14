@@ -54,6 +54,68 @@ _CLAUSE_DELIMITERS: frozenset[str] = frozenset({";", ":", ",", "\u2014"})
 _DASH_DELIMITER: str = " - "
 _OOM_MARKERS: tuple[str, ...] = ("out of memory", "cudnn_status_alloc_failed")
 
+ORPHEUS_START_OF_HUMAN: int = 128259
+ORPHEUS_END_OF_TEXT: int = 128009
+ORPHEUS_END_OF_HUMAN: int = 128260
+ORPHEUS_START_OF_AI: int = 128261
+ORPHEUS_START_OF_SPEECH: int = 128257
+ORPHEUS_END_OF_SPEECH: int = 128258
+ORPHEUS_AUDIO_TOKENS_START: int = 128266
+ORPHEUS_SNAC_CODEBOOK_SIZE: int = 4096
+ORPHEUS_SNAC_TOKENS_PER_FRAME: int = 7
+ORPHEUS_PAD_TOKEN_ID: int = 128263
+DEFAULT_SNAC_MODEL_ID: str = "hubertsiuzdak/snac_24khz"
+
+
+def resolve_hf_cache_dir(hf_home: str) -> str:
+    """Resolve the Hugging Face Hub cache directory inside ``hf_home``.
+
+    Pre-conditions: ``hf_home`` is a non-empty filesystem path.
+    Post-conditions: returns ``<hf_home>/hub`` when that subdirectory exists,
+        otherwise returns ``hf_home`` verbatim.
+    """
+    hub_dir = os.path.join(hf_home, "hub")
+    if os.path.isdir(hub_dir):
+        return hub_dir
+    return hf_home
+
+
+def decode_orpheus_snac_tokens(
+    token_ids: Sequence[int],
+) -> tuple[list[int], list[int], list[int]]:
+    """Unpack Orpheus-3B audio tokens into three 24 kHz SNAC codebook streams.
+
+    Pre-conditions: ``token_ids`` is an integer sequence emitted after the prompt prefix.
+    Post-conditions: returns ``(layer_1, layer_2, layer_3)`` with every code clamped to
+        ``[0, 4095]`` and frame ratios ``1 : 2 : 4``; raises ``TTSTransientError`` if fewer
+        than one complete 7-token frame precedes ``ORPHEUS_END_OF_SPEECH``.
+    """
+    codes: list[int] = []
+    for raw_tok in token_ids:
+        tok = int(raw_tok)
+        if tok == ORPHEUS_END_OF_SPEECH:
+            break
+        if tok >= ORPHEUS_AUDIO_TOKENS_START:
+            codes.append(tok - ORPHEUS_AUDIO_TOKENS_START)
+    n_frames = len(codes) // ORPHEUS_SNAC_TOKENS_PER_FRAME
+    if n_frames <= 0:
+        raise TTSTransientError("orpheus generation yielded no decodable SNAC frames")
+    limit = ORPHEUS_SNAC_CODEBOOK_SIZE - 1
+    layer_1: list[int] = []
+    layer_2: list[int] = []
+    layer_3: list[int] = []
+    for frame_idx in range(n_frames):
+        base = frame_idx * ORPHEUS_SNAC_TOKENS_PER_FRAME
+        t0, t1, t2, t3, t4, t5, t6 = codes[base : base + ORPHEUS_SNAC_TOKENS_PER_FRAME]
+        layer_1.append(max(0, min(limit, t0)))
+        layer_2.append(max(0, min(limit, t1 - ORPHEUS_SNAC_CODEBOOK_SIZE)))
+        layer_3.append(max(0, min(limit, t2 - 2 * ORPHEUS_SNAC_CODEBOOK_SIZE)))
+        layer_3.append(max(0, min(limit, t3 - 3 * ORPHEUS_SNAC_CODEBOOK_SIZE)))
+        layer_2.append(max(0, min(limit, t4 - 4 * ORPHEUS_SNAC_CODEBOOK_SIZE)))
+        layer_3.append(max(0, min(limit, t5 - 5 * ORPHEUS_SNAC_CODEBOOK_SIZE)))
+        layer_3.append(max(0, min(limit, t6 - 6 * ORPHEUS_SNAC_CODEBOOK_SIZE)))
+    return layer_1, layer_2, layer_3
+
 
 class TTSStageError(Exception):
     """Base stage failure carrying a process exit code and a secret-free message.
@@ -827,7 +889,7 @@ class _BaseTransformersTTSBackend:
         return {
             "torch_dtype": torch.bfloat16,
             "local_files_only": self._env_cfg.hf_hub_offline,
-            "cache_dir": self._env_cfg.hf_home,
+            "cache_dir": resolve_hf_cache_dir(self._env_cfg.hf_home),
         }
 
     def _uses_processor(self) -> bool:
@@ -862,6 +924,7 @@ class _BaseTransformersTTSBackend:
                 self._processor = AutoProcessor.from_pretrained(
                     model_id,
                     cache_dir=kwargs["cache_dir"],
+                    local_files_only=kwargs["local_files_only"],
                 )
                 self._tokenizer = getattr(self._processor, "tokenizer", None)
             if self._tokenizer is None:
@@ -873,6 +936,8 @@ class _BaseTransformersTTSBackend:
             self._model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
             if hasattr(self._model, "eval"):
                 self._model.eval()
+            if self._cuda_available(torch) and hasattr(self._model, "to"):
+                self._model = self._model.to("cuda")
         except Exception as exc:
             self._release_memory(torch)
             if is_oom_error(exc):
@@ -891,6 +956,56 @@ class _BaseTransformersTTSBackend:
     def _fast_path_waveform(self, prompt: str, seed: int) -> npt.NDArray[np.float32] | None:
         """Optional dedicated-library fast path; return None to use transformers."""
         return None
+
+    @staticmethod
+    def _model_device(model: Any) -> Any:
+        """Resolve the execution device from a loaded model module."""
+        if hasattr(model, "device"):
+            return model.device
+        params = getattr(model, "parameters", None)
+        if callable(params):
+            return next(params()).device
+        return "cpu"
+
+    def _encode_inputs(
+        self,
+        torch: Any,
+        tokenizer: Any,
+        text: str,
+        voice_preset: str,
+        device: Any,
+    ) -> dict[str, Any]:
+        """Encode one chunk into model input tensors placed on ``device``."""
+        prompt = self._format_prompt(text, voice_preset)
+        encoded: Any = tokenizer(prompt, return_tensors="pt")
+        return {
+            name: value.to(device) if hasattr(value, "to") else value
+            for name, value in encoded.items()
+        }
+
+    def _generate_kwargs(self, prompt: str, encoded: Mapping[str, Any]) -> dict[str, Any]:
+        """Build Hugging Face ``model.generate`` keyword arguments."""
+        del encoded
+        return {
+            "do_sample": True,
+            "max_new_tokens": self._max_new_tokens(prompt),
+        }
+
+    @staticmethod
+    def _extract_generated_tokens(generated: Any, encoded: Mapping[str, Any]) -> Any:
+        """Strip prompt prefix tokens when ``generated`` is a 2-D token batch."""
+        input_ids = encoded.get("input_ids")
+        if (
+            input_ids is not None
+            and hasattr(generated, "ndim")
+            and getattr(generated, "ndim", 0) == 2
+            and hasattr(input_ids, "shape")
+            and len(input_ids.shape) == 2
+        ):
+            prompt_len = int(input_ids.shape[1])
+            if int(generated.shape[1]) > prompt_len:
+                return generated[:, prompt_len:]
+        return generated
 
     def _max_new_tokens(self, prompt: str) -> int:
         """Bound generation length from the prompt size and output sample rate."""
@@ -960,18 +1075,20 @@ class _BaseTransformersTTSBackend:
             model = self._model
             if tokenizer is None or model is None:
                 raise TTSTransientError("backend is missing a tokenizer or model")
-            encoded: Any = tokenizer(prompt, return_tensors="pt")
-            device = next(model.parameters()).device
-            encoded = {name: value.to(device) for name, value in encoded.items()}
-            generator = torch.manual_seed(int(seed))
+            device = self._model_device(model)
+            encoded = self._encode_inputs(torch, tokenizer, text, voice_preset, device)
+            torch.manual_seed(int(seed))
+            if self._cuda_available(torch) and hasattr(torch, "cuda"):
+                cuda_mod = torch.cuda
+                if hasattr(cuda_mod, "manual_seed_all"):
+                    cuda_mod.manual_seed_all(int(seed))
             with torch.no_grad():
                 generated = model.generate(
                     **encoded,
-                    do_sample=True,
-                    generator=generator,
-                    max_new_tokens=self._max_new_tokens(prompt),
+                    **self._generate_kwargs(prompt, encoded),
                 )
-            waveform = self._decode_waveform(torch, generated)
+            generated_tokens = self._extract_generated_tokens(generated, encoded)
+            waveform = self._decode_waveform(torch, generated_tokens)
         except TTSStageError:
             raise
         except Exception as exc:
@@ -1034,10 +1151,134 @@ class OrpheusTTSBackend(_BaseTransformersTTSBackend):
         """Store configuration and leave the optional orpheus_tts engine unset.
 
         Pre-conditions: spec and env_cfg are validated models.
-        Post-conditions: no torch, transformers, or orpheus_tts import has happened yet.
+        Post-conditions: no torch, transformers, snac, or orpheus_tts import has happened yet.
         """
         super().__init__(spec, env_cfg)
         self._orpheus_engine: Any = None
+        self._snac_model: Any = None
+
+    def _encode_inputs(
+        self,
+        torch: Any,
+        tokenizer: Any,
+        text: str,
+        voice_preset: str,
+        device: Any,
+    ) -> dict[str, Any]:
+        """Format the Orpheus-3B prompt token sequence around text tokens.
+
+        Pre-conditions: ``tokenizer`` is a loaded tokenizer; ``device`` matches model placement.
+        Post-conditions: returns ``input_ids`` and ``attention_mask`` tensors on ``device``,
+            wrapped with Orpheus control tokens when ``tokenizer.encode`` is available.
+        """
+        if not callable(getattr(tokenizer, "encode", None)):
+            return super()._encode_inputs(torch, tokenizer, text, voice_preset, device)
+        prompt_text = f"{voice_preset}: {text}"
+        encoded_ids = [
+            int(tok)
+            for tok in tokenizer.encode(prompt_text, add_special_tokens=False)
+        ]
+        prompt_ids = [
+            ORPHEUS_START_OF_HUMAN,
+            *encoded_ids,
+            ORPHEUS_END_OF_TEXT,
+            ORPHEUS_END_OF_HUMAN,
+            ORPHEUS_START_OF_AI,
+            ORPHEUS_START_OF_SPEECH,
+        ]
+        input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+        attention_mask = torch.ones_like(input_ids)
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+
+    def _generate_kwargs(self, prompt: str, encoded: Mapping[str, Any]) -> dict[str, Any]:
+        """Return Orpheus-3B sampling parameters bounded by EOS audio token."""
+        del encoded
+        return {
+            "do_sample": True,
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "repetition_penalty": 1.1,
+            "eos_token_id": ORPHEUS_END_OF_SPEECH,
+            "pad_token_id": ORPHEUS_PAD_TOKEN_ID,
+            "max_new_tokens": self._max_new_tokens(prompt),
+        }
+
+    def _ensure_snac_loaded(self, torch: Any, device: Any) -> Any:
+        """Lazily load and cache the 24 kHz SNAC audio codec onto ``device``."""
+        if self._snac_model is not None:
+            return self._snac_model
+        os.environ.setdefault("HF_HOME", self._env_cfg.hf_home)
+        if self._env_cfg.hf_hub_offline:
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        try:
+            from snac import SNAC
+        except ImportError as exc:
+            raise TTSTransientError("snac is not installed in this image") from exc
+        try:
+            snac_model: Any = SNAC.from_pretrained(DEFAULT_SNAC_MODEL_ID)
+            if hasattr(snac_model, "eval"):
+                snac_model.eval()
+            if hasattr(snac_model, "to"):
+                snac_model = snac_model.to(device)
+            self._snac_model = snac_model
+            return snac_model
+        except Exception as exc:
+            self._release_memory(torch)
+            if is_oom_error(exc):
+                raise TTSOutOfMemoryError(
+                    "orpheus snac decoder load exhausted memory"
+                ) from exc
+            raise TTSTransientError(
+                f"orpheus snac decoder load failed: {type(exc).__name__}"
+            ) from exc
+
+    @staticmethod
+    def _token_sequence(generated: Any) -> list[int]:
+        """Flatten a 1-D or batch-1 generated token tensor/sequence to ints."""
+        value: Any = generated
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().tolist()
+        elif hasattr(value, "tolist"):
+            value = value.tolist()
+        if isinstance(value, list) and value and isinstance(value[0], list):
+            value = value[0]
+        if not isinstance(value, Sequence) or isinstance(value, str | bytes):
+            raise TTSTransientError("orpheus generation did not return a token sequence")
+        return [int(item) for item in value]
+
+    def _decode_waveform(self, torch: Any, generated: Any) -> npt.NDArray[np.float32]:
+        """Decode Orpheus-3B tokens using SNAC 24 kHz unless the model has a built-in decoder.
+
+        Pre-conditions: ``generated`` holds newly generated tokens from ``model.generate``.
+        Post-conditions: returns a 1-D float32 mono waveform array; raises ``TTSTransientError``
+            when no frames can be unpacked or the SNAC decoder fails.
+        """
+        model = self._model
+        has_builtin_decoder = any(
+            getattr(model, attr, None) is not None
+            for attr in ("audio_decoder", "decoder", "vocoder")
+        )
+        if has_builtin_decoder:
+            return super()._decode_waveform(torch, generated)
+        if self._processor is not None and hasattr(self._processor, "decode"):
+            return super()._decode_waveform(torch, generated)
+        layer_1, layer_2, layer_3 = decode_orpheus_snac_tokens(self._token_sequence(generated))
+        device = self._model_device(model)
+        snac_model = self._ensure_snac_loaded(torch, device)
+        codes = [
+            torch.tensor([layer_1], dtype=torch.int32, device=device),
+            torch.tensor([layer_2], dtype=torch.int32, device=device),
+            torch.tensor([layer_3], dtype=torch.int32, device=device),
+        ]
+        with torch.no_grad():
+            decoded = snac_model.decode(codes)
+        arr = self._to_float32_array(decoded)
+        if arr.ndim > 1 and all(dim == 1 for dim in arr.shape[:-1]):
+            arr = arr.reshape(-1)
+        return arr
 
     @property
     def backend_kind(self) -> TTSBackendKind:

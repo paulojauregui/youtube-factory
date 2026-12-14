@@ -2512,6 +2512,24 @@ files = [
 ]
 
 [[package]]
+name = "snac"
+version = "1.2.1"
+description = "Multi-Scale Neural Audio Codec"
+optional = false
+python-versions = "*"
+groups = ["gpu"]
+files = [
+    {file = "snac-1.2.1-py3-none-any.whl", hash = "sha256:96f90e221121ad03d6e3b060a787268b1efdbe424560a58f6f732df6d4914dc7"},
+    {file = "snac-1.2.1.tar.gz", hash = "sha256:697f27fc5b98308eee8946739e5fd9c1b4ec629ef51b4f01c08dace1290685ee"},
+]
+
+[package.dependencies]
+einops = "*"
+huggingface-hub = "*"
+numpy = "*"
+torch = "*"
+
+[[package]]
 name = "sympy"
 version = "1.14.0"
 description = "Computer algebra system (CAS) in Python"
@@ -2805,4 +2823,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.15"
-content-hash = "caf9ad1cc621f9332069f34f30e672f19e20c3220250b9095b732436e1c1668e"
+content-hash = "f05ddcc54bb519c83d74f3131c3110d73c2950ae86882a5ae020a15737a4cadb"

@@ -11,8 +11,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import sys
+import types
 import wave
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -39,6 +42,16 @@ from yt_tts.config import (
     TTSStageSpec,
 )
 from yt_tts.synthesizer import (
+    ORPHEUS_AUDIO_TOKENS_START,
+    ORPHEUS_END_OF_HUMAN,
+    ORPHEUS_END_OF_SPEECH,
+    ORPHEUS_END_OF_TEXT,
+    ORPHEUS_PAD_TOKEN_ID,
+    ORPHEUS_SNAC_CODEBOOK_SIZE,
+    ORPHEUS_START_OF_AI,
+    ORPHEUS_START_OF_HUMAN,
+    ORPHEUS_START_OF_SPEECH,
+    OrpheusTTSBackend,
     TextChunk,
     TTSDataError,
     TTSStageError,
@@ -46,7 +59,9 @@ from yt_tts.synthesizer import (
     TTSTransientError,
     build_narration_chunks,
     chunk_sentence_text,
+    decode_orpheus_snac_tokens,
     parse_stage_spec,
+    resolve_hf_cache_dir,
     run_cli,
 )
 
@@ -746,3 +761,215 @@ def test_run_cli_exit_codes_and_secret_safety() -> None:
     )
     assert code == EXIT_UNAVAILABLE
     _assert_no_secrets(out, err)
+
+
+
+def test_resolve_hf_cache_dir_prefers_hub_subdir(tmp_path: Path) -> None:
+    """Verify resolve_hf_cache_dir selects <hf_home>/hub when present.
+
+    Pre-conditions: tmp_path exists as a temporary filesystem directory.
+    Post-conditions: returns str(tmp_path) without hub/, and str(tmp_path / "hub") once created.
+    """
+    assert resolve_hf_cache_dir(str(tmp_path)) == str(tmp_path)
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir()
+    assert resolve_hf_cache_dir(str(tmp_path)) == str(hub_dir)
+
+
+def test_decode_orpheus_snac_tokens_unpacks_frames_and_rejects_empty() -> None:
+    """Verify 7-token Orpheus frame unpacking and empty-frame error handling.
+
+    Pre-conditions: audio tokens offset by ORPHEUS_AUDIO_TOKENS_START + slot * 4096.
+    Post-conditions: extracts clamped [0, 4095] codes before END_OF_SPEECH and discards trailing
+        partial frames; raises TTSTransientError when zero full frames are present.
+    """
+    offset = ORPHEUS_AUDIO_TOKENS_START
+    step = ORPHEUS_SNAC_CODEBOOK_SIZE
+    frame = [
+        offset + 11,
+        offset + step + 22,
+        offset + 2 * step + 33,
+        offset + 3 * step + 44,
+        offset + 4 * step + 55,
+        offset + 5 * step + 66,
+        offset + 6 * step + 77,
+    ]
+    trailing_partial = [offset + 99, offset + step + 88]
+    l1, l2, l3 = decode_orpheus_snac_tokens(
+        [100, *frame, *trailing_partial, ORPHEUS_END_OF_SPEECH, offset + 5]
+    )
+    assert l1 == [11]
+    assert l2 == [22, 55]
+    assert l3 == [33, 44, 66, 77]
+
+    with pytest.raises(TTSTransientError):
+        decode_orpheus_snac_tokens([10, 20, offset + 1, ORPHEUS_END_OF_SPEECH])
+
+
+def test_orpheus_backend_prompt_generation_and_snac_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify OrpheusTTSBackend encodes prompts, skips invalid generator kwarg, and decodes SNAC.
+
+    Pre-conditions: torch, transformers, and snac are stubbed via sys.modules.
+    Post-conditions: cache_dir resolves to <hf_home>/hub, generate receives eos/pad tokens without
+        generator, and (1, 1, N) SNAC output is normalised to 1-D float32 audio.
+    """
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir()
+    captured: dict[str, Any] = {}
+
+    class _FakeTensor:
+        def __init__(self, data: Any, dtype: Any = None, device: Any = "cpu") -> None:
+            self.arr = np.asarray(data)
+            self.dtype = dtype
+            self.device = device
+            self.ndim = self.arr.ndim
+            self.shape = self.arr.shape
+
+        def to(self, device: Any) -> _FakeTensor:
+            return _FakeTensor(self.arr, dtype=self.dtype, device=device)
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def float(self) -> _FakeTensor:
+            return _FakeTensor(self.arr.astype(np.float32), device=self.device)
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> npt.NDArray[Any]:
+            return self.arr
+
+        def tolist(self) -> Any:
+            return self.arr.tolist()
+
+        def __getitem__(self, item: Any) -> Any:
+            return _FakeTensor(self.arr[item], dtype=self.dtype, device=self.device)
+
+    class _FakeNoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.long = "int64"  # type: ignore[attr-defined]
+    fake_torch.int32 = "int32"  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: False,
+        empty_cache=lambda: None,
+        manual_seed_all=lambda _s: None,
+        max_memory_allocated=lambda: 0,
+        memory_allocated=lambda: 0,
+    )
+    fake_torch.manual_seed = lambda _s: None  # type: ignore[attr-defined]
+    fake_torch.no_grad = lambda: _FakeNoGrad()  # type: ignore[attr-defined]
+    fake_torch.tensor = (  # type: ignore[attr-defined]
+        lambda data, dtype=None, device="cpu": _FakeTensor(data, dtype=dtype, device=device)
+    )
+    fake_torch.ones_like = lambda t: _FakeTensor(np.ones(t.shape, dtype=np.int64))  # type: ignore[attr-defined]
+
+    class _FakeTokenizer:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> _FakeTokenizer:
+            captured["tok_model_id"] = model_id
+            captured["tok_kwargs"] = dict(kwargs)
+            return cls()
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            captured["encoded_text"] = text
+            captured["add_special_tokens"] = add_special_tokens
+            return [42, 43]
+
+    class _FakeCausalLM:
+        def __init__(self) -> None:
+            self.device = "cpu"
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> _FakeCausalLM:
+            captured["lm_model_id"] = model_id
+            captured["lm_kwargs"] = dict(kwargs)
+            return cls()
+
+        def eval(self) -> _FakeCausalLM:
+            return self
+
+        def generate(self, **kwargs: Any) -> _FakeTensor:
+            captured["generate_kwargs"] = dict(kwargs)
+            prompt_row = kwargs["input_ids"].tolist()[0]
+            offset = ORPHEUS_AUDIO_TOKENS_START
+            step = ORPHEUS_SNAC_CODEBOOK_SIZE
+            audio_tokens = [
+                offset + 1,
+                offset + step + 2,
+                offset + 2 * step + 3,
+                offset + 3 * step + 4,
+                offset + 4 * step + 5,
+                offset + 5 * step + 6,
+                offset + 6 * step + 7,
+                ORPHEUS_END_OF_SPEECH,
+            ]
+            return _FakeTensor([prompt_row + audio_tokens])
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoTokenizer = _FakeTokenizer  # type: ignore[attr-defined]
+    fake_transformers.AutoProcessor = types.SimpleNamespace()  # type: ignore[attr-defined]
+    fake_transformers.AutoModelForCausalLM = _FakeCausalLM  # type: ignore[attr-defined]
+
+    class _FakeSNAC:
+        @classmethod
+        def from_pretrained(cls, model_id: str) -> _FakeSNAC:
+            captured["snac_model_id"] = model_id
+            return cls()
+
+        def eval(self) -> _FakeSNAC:
+            return self
+
+        def to(self, _device: Any) -> _FakeSNAC:
+            return self
+
+        def decode(self, codes: list[_FakeTensor]) -> _FakeTensor:
+            captured["snac_codes"] = [c.tolist()[0] for c in codes]
+            return _FakeTensor([[[0.25, -0.5, 0.75]]])
+
+    fake_snac = types.ModuleType("snac")
+    fake_snac.SNAC = _FakeSNAC  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "snac", fake_snac)
+
+    env_dict = _base_env()
+    env_dict["HF_HOME"] = str(tmp_path)
+    env_cfg = ContainerEnvConfig.from_env(env_dict)
+    spec = TTSStageSpec.model_validate(_spec_payload())
+    backend = OrpheusTTSBackend(spec, env_cfg)
+
+    pcm = backend.synthesize_chunk("Hello world.", "leo", 7)
+
+    assert captured["tok_kwargs"]["cache_dir"] == str(hub_dir)
+    assert captured["lm_kwargs"]["cache_dir"] == str(hub_dir)
+    assert captured["encoded_text"] == "leo: Hello world."
+    assert captured["add_special_tokens"] is False
+    gen_kwargs = captured["generate_kwargs"]
+    assert "generator" not in gen_kwargs
+    assert gen_kwargs["eos_token_id"] == ORPHEUS_END_OF_SPEECH
+    assert gen_kwargs["pad_token_id"] == ORPHEUS_PAD_TOKEN_ID
+    assert gen_kwargs["input_ids"].tolist()[0] == [
+        ORPHEUS_START_OF_HUMAN,
+        42,
+        43,
+        ORPHEUS_END_OF_TEXT,
+        ORPHEUS_END_OF_HUMAN,
+        ORPHEUS_START_OF_AI,
+        ORPHEUS_START_OF_SPEECH,
+    ]
+    assert captured["snac_codes"] == [[1], [2, 5], [3, 4, 6, 7]]
+    assert pcm.ndim == 1
+    assert pcm.dtype == np.float32
+    assert np.allclose(pcm, np.array([0.25, -0.5, 0.75], dtype=np.float32))

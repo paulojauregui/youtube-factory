@@ -236,3 +236,16 @@ def test_progress_background_heartbeat() -> None:
         assert record["type"] == "progress"
         assert record["scene"] == 3
         assert isinstance(record["mem_gib"], float)
+
+
+
+def test_resolve_hf_cache_dir_prefers_hub_subdir(tmp_path: Path) -> None:
+    """Verify resolve_hf_cache_dir returns <hf_home>/hub when present.
+
+    Pre-conditions: tmp_path exists as a directory.
+    Post-conditions: falls back to tmp_path without hub/ and returns hub/ once created.
+    """
+    assert animator.resolve_hf_cache_dir(str(tmp_path)) == str(tmp_path)
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir()
+    assert animator.resolve_hf_cache_dir(str(tmp_path)) == str(hub_dir)

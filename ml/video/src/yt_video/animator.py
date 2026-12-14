@@ -147,6 +147,19 @@ DEFAULT_NEGATIVE_PROMPT: Final[str] = (
     "blurry, distorted, low quality, text overlay, watermark, static frame"
 )
 DEFAULT_S3_REGION: Final[str] = "us-east-1"
+def resolve_hf_cache_dir(hf_home: str) -> str:
+    """Resolve the Hugging Face Hub cache directory inside ``hf_home``.
+
+    Pre-conditions: ``hf_home`` is a non-empty filesystem path.
+    Post-conditions: returns ``<hf_home>/hub`` when that subdirectory exists,
+        otherwise returns ``hf_home`` verbatim.
+    """
+    hub_dir = os.path.join(hf_home, "hub")
+    if os.path.isdir(hub_dir):
+        return hub_dir
+    return hf_home
+
+
 DEFAULT_HF_HOME: Final[str] = "/models"
 DEFAULT_SEED: Final[int] = 42
 MIN_NUM_FRAMES: Final[int] = 17
@@ -1518,14 +1531,14 @@ class Wan22DiffusersBackend:
                 self._model_id,
                 subfolder="vae",
                 torch_dtype=torch.bfloat16,
-                cache_dir=self._env_cfg.hf_home,
+                cache_dir=resolve_hf_cache_dir(self._env_cfg.hf_home),
                 local_files_only=self._env_cfg.hf_hub_offline,
             )
             pipeline = WanImageToVideoPipeline.from_pretrained(
                 self._model_id,
                 vae=vae,
                 torch_dtype=torch.bfloat16,
-                cache_dir=self._env_cfg.hf_home,
+                cache_dir=resolve_hf_cache_dir(self._env_cfg.hf_home),
                 local_files_only=self._env_cfg.hf_hub_offline,
             )
             device = "cuda" if torch.cuda.is_available() else "cpu"

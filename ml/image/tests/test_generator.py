@@ -13,10 +13,14 @@ import hashlib
 import io
 import json
 import sys
+import types
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, cast
 
+import pytest
 from PIL import Image
+from pydantic import SecretStr
 
 from yt_image.generator import (
     DEFAULT_MODEL_FLUX2_KLEIN,
@@ -25,6 +29,7 @@ from yt_image.generator import (
     EXIT_OOM,
     EXIT_UNAVAILABLE,
     ContainerEnvConfig,
+    FluxDiffusersBackend,
     ImageBackend,
     ImageDataError,
     ImageOutOfMemoryError,
@@ -36,6 +41,7 @@ from yt_image.generator import (
     StageResultPayload,
     compose_flux_prompt,
     is_oom_error,
+    resolve_hf_cache_dir,
     run_cli,
 )
 from yt_image.thumbnail import (
@@ -797,3 +803,62 @@ def test_lazy_gpu_imports_absent_on_cpu() -> None:
     assert heavy == []
     assert "torch" not in sys.modules
     assert "diffusers" not in sys.modules
+
+
+
+def test_resolve_hf_cache_dir_and_flux2_klein_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Flux2KleinPipeline selection and <hf_home>/hub cache_dir resolution.
+
+    Pre-conditions: fake torch and diffusers modules injected into sys.modules.
+    Post-conditions: Flux2KleinPipeline is preferred for flux2_klein and cache_dir points to hub/.
+    """
+    assert resolve_hf_cache_dir(str(tmp_path)) == str(tmp_path)
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir()
+    assert resolve_hf_cache_dir(str(tmp_path)) == str(hub_dir)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeFlux2KleinPipeline:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> _FakeFlux2KleinPipeline:
+            captured["model_id"] = model_id
+            captured["kwargs"] = dict(kwargs)
+            return cls()
+
+        def to(self, _device: str) -> _FakeFlux2KleinPipeline:
+            return self
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: False,
+        empty_cache=lambda: None,
+    )
+    fake_diffusers = types.ModuleType("diffusers")
+    fake_diffusers.Flux2KleinPipeline = _FakeFlux2KleinPipeline  # type: ignore[attr-defined]
+    fake_diffusers.Flux2Pipeline = object  # type: ignore[attr-defined]
+    fake_diffusers.FluxPipeline = object  # type: ignore[attr-defined]
+    fake_diffusers.DiffusionPipeline = object  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+
+    env_cfg = ContainerEnvConfig(
+        stage_spec_s3_key="runs/r/stage_spec.json",
+        stage_result_s3_key="runs/r/stage_result.json",
+        s3_endpoint="http://s3.local:8333",
+        s3_bucket="yt",
+        s3_access_key=SecretStr("ak"),
+        s3_secret_key=SecretStr("sk"),
+        hf_home=str(tmp_path),
+    )
+    spec = ImageStageSpec.model_validate(_base_spec())
+    backend = FluxDiffusersBackend(spec, env_cfg)
+    backend._ensure_loaded()
+
+    assert captured["model_id"] == DEFAULT_MODEL_FLUX2_KLEIN
+    assert captured["kwargs"]["cache_dir"] == str(hub_dir)
