@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/db"
 	"github.com/paulojauregui/youtube-factory/internal/gpuexec"
 	"github.com/paulojauregui/youtube-factory/internal/notify"
@@ -434,5 +435,41 @@ func TestNewHTTPServerAndGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("ServeUntilCancel did not return after shutdown")
+	}
+}
+
+// TestResolveMediaSigningSecretAndDisabledWebhook verifies Dashboard-Only mode
+// derives a 32-byte media signing secret when Telegram is unconfigured and
+// mounts the fail-closed 404 webhook handler cleanly.
+//
+// Pre-conditions: none.
+// Post-conditions: derived secret is 32 bytes and deterministic; explicit
+// webhook secret takes precedence; router serves 404 on /webhooks/telegram.
+func TestResolveMediaSigningSecretAndDisabledWebhook(t *testing.T) {
+	cfg := &config.Config{
+		Security: config.SecurityConfig{OAuthTokenKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+	}
+	derived := resolveMediaSigningSecret(cfg)
+	if len(derived) != 32 {
+		t.Fatalf("derived secret len = %d, want 32", len(derived))
+	}
+
+	cfg.Telegram.WebhookSecret = "explicit-webhook-secret-12345"
+	explicit := resolveMediaSigningSecret(cfg)
+	if string(explicit) != cfg.Telegram.WebhookSecret {
+		t.Fatalf("explicit secret = %q, want %q", string(explicit), cfg.Telegram.WebhookSecret)
+	}
+
+	deps := newTestDeps(t, &stubDashboardBackend{}, nil)
+	deps.Webhook = notify.NewDisabledWebhookHandler()
+	router, err := NewRouter(deps)
+	if err != nil {
+		t.Fatalf("NewRouter(disabled webhook): %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, TelegramWebhookRoute, strings.NewReader("{}"))
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST %s (disabled) status = %d, want 404", TelegramWebhookRoute, rec.Code)
 	}
 }

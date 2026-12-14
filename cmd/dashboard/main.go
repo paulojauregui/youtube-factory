@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -185,6 +186,20 @@ func ServeUntilCancel(ctx context.Context, srv *http.Server, ln net.Listener, lo
 	}
 }
 
+// resolveMediaSigningSecret returns the HMAC secret for short-lived S3 media
+// proxy tokens, preferring TELEGRAM_WEBHOOK_SECRET when configured and
+// otherwise deriving a domain-separated 32-byte key from OAUTH_TOKEN_ENCRYPTION_KEY.
+//
+// Pre-conditions: cfg is non-nil and passed Config.Validate.
+// Post-conditions: returned slice is at least 16 bytes and never mutates cfg.
+func resolveMediaSigningSecret(cfg *config.Config) []byte {
+	if secret := strings.TrimSpace(cfg.Telegram.WebhookSecret); secret != "" {
+		return []byte(secret)
+	}
+	sum := sha256.Sum256([]byte("youtube-factory:media-token-v1:" + cfg.Security.OAuthTokenKey))
+	return sum[:]
+}
+
 // run wires the dashboard dependencies and drives the server lifecycle.
 //
 // Pre-conditions: ctx must be non-nil and cancellable; logger must be non-nil.
@@ -217,9 +232,14 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 	defer tc.Close()
 
-	tgClient, err := notify.NewClientFromConfig(cfg.Telegram, cfg.Dashboard, nil)
-	if err != nil {
-		return fmt.Errorf("dashboard: create telegram client: %w", err)
+	var tgClient *notify.Client
+	if cfg.Telegram.Enabled() {
+		tgClient, err = notify.NewClientFromConfig(cfg.Telegram, cfg.Dashboard, nil)
+		if err != nil {
+			return fmt.Errorf("dashboard: create telegram client: %w", err)
+		}
+	} else {
+		logger.Info("telegram integration disabled; serving web dashboard without telegram webhook")
 	}
 
 	// The YouTube uploader is optional: without an OAuth client document the
@@ -242,7 +262,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 
 	backend := newDashboardBackend(store, s3Client, tc, cfg, uploader)
 
-	signer, err := web.NewMediaTokenSigner([]byte(cfg.Telegram.WebhookSecret), web.DefaultMediaTokenTTL, nil)
+	signer, err := web.NewMediaTokenSigner(resolveMediaSigningSecret(cfg), web.DefaultMediaTokenTTL, nil)
 	if err != nil {
 		return fmt.Errorf("dashboard: create media token signer: %w", err)
 	}
@@ -283,15 +303,20 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("dashboard: create analytics handler: %w", err)
 	}
-	webhookH, err := notify.NewWebhookHandler(notify.WebhookConfig{
-		WebhookSecret: cfg.Telegram.WebhookSecret,
-		AllowedChatID: cfg.Telegram.ChatID,
-		Store:         store,
-		Signals:       tc,
-		Responder:     tgClient,
-	})
-	if err != nil {
-		return fmt.Errorf("dashboard: create webhook handler: %w", err)
+	var webhookH http.Handler
+	if cfg.Telegram.Enabled() {
+		webhookH, err = notify.NewWebhookHandler(notify.WebhookConfig{
+			WebhookSecret: cfg.Telegram.WebhookSecret,
+			AllowedChatID: cfg.Telegram.ChatID,
+			Store:         store,
+			Signals:       tc,
+			Responder:     tgClient,
+		})
+		if err != nil {
+			return fmt.Errorf("dashboard: create webhook handler: %w", err)
+		}
+	} else {
+		webhookH = notify.NewDisabledWebhookHandler()
 	}
 
 	router, err := NewRouter(DashboardDeps{

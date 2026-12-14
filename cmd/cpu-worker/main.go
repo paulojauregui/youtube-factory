@@ -320,9 +320,16 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("cpu-worker: init script generator: %w", err)
 	}
 
-	brollClient, err := broll.NewClient(cfg.BRoll)
-	if err != nil {
-		return fmt.Errorf("cpu-worker: init broll client: %w", err)
+	var brollFetcher workflows.BRollFetcher
+	if cfg.BRoll.Enabled() {
+		brollClient, bErr := broll.NewClient(cfg.BRoll)
+		if bErr != nil {
+			return fmt.Errorf("cpu-worker: init broll client: %w", bErr)
+		}
+		brollFetcher = brollClient
+	} else {
+		logger.Info("stock b-roll providers disabled; running pure local GPU rendering")
+		brollFetcher = broll.NewNoopFetcher()
 	}
 
 	var musicSel *broll.MusicSelector
@@ -340,9 +347,20 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("cpu-worker: init compositor: %w", err)
 	}
 
-	notifier, err := notify.NewClientFromConfig(cfg.Telegram, cfg.Dashboard, nil)
-	if err != nil {
-		return fmt.Errorf("cpu-worker: init notifier: %w", err)
+	var notifier workflows.ReviewNotifier
+	if cfg.Telegram.Enabled() {
+		tgNotifier, nErr := notify.NewClientFromConfig(cfg.Telegram, cfg.Dashboard, nil)
+		if nErr != nil {
+			return fmt.Errorf("cpu-worker: init notifier: %w", nErr)
+		}
+		notifier = tgNotifier
+	} else {
+		logger.Info("telegram notifications disabled; operating in web dashboard review mode")
+		noopNotifier, nErr := notify.NewNoopNotifier(cfg.Dashboard.BaseURL)
+		if nErr != nil {
+			return fmt.Errorf("cpu-worker: init noop notifier: %w", nErr)
+		}
+		notifier = noopNotifier
 	}
 
 	quotaGuard, err := youtube.NewQuotaGuard(store, youtube.QuotaGuardConfigFromConfig(cfg.YouTube))
@@ -364,7 +382,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 
 	cpuActs, err := workflows.NewCPUActivities(workflows.CPUActivitiesConfig{
 		Repo: store, Store: s3Client, Discoverer: discoverer, Generator: generator,
-		BRoll: brollClient, Music: musicSel, Compositor: compositor, Notifier: notifier,
+		BRoll: brollFetcher, Music: musicSel, Compositor: compositor, Notifier: notifier,
 		Quota: quotaGuard, Uploader: uploader,
 		LUTDir:   envOrDefault(EnvLUTDir, DefaultLUTDir),
 		FontsDir: envOrDefault(EnvFontsDir, DefaultFontsDir),
