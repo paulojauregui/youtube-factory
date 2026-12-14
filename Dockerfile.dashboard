@@ -8,9 +8,9 @@
 #   internal/, config/ and config/channels.yaml; the Go module builds cleanly
 #   for the requested TARGETOS/TARGETARCH.
 # Post-conditions: an OCI image is produced whose entrypoint is
-#   /usr/local/bin/dashboard (mode 0755, owned by 10001:10001), listening on
-#   8080 via DASHBOARD_PORT, reading CHANNELS_CONFIG_PATH from the config copy
-#   at /app/config/channels.yaml (mode 0644).
+#   /usr/local/bin/dashboard (mode 0755), listening on 8080 via DASHBOARD_PORT,
+#   reading CHANNELS_CONFIG_PATH from /app/config/channels.yaml (directory mode
+#   0755, file mode 0644, readable by UID/GID 10001:10001).
 
 FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
 ARG TARGETOS=linux
@@ -25,14 +25,16 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY config ./config
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/dashboard ./cmd/dashboard
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/dashboard ./cmd/dashboard \
+    && install -d -m 0755 /out/app/config \
+    && install -m 0644 config/channels.yaml /out/app/config/channels.yaml
 
 FROM gcr.io/distroless/static:nonroot
 
 WORKDIR /app
 
 COPY --from=builder --chmod=0755 /out/dashboard /usr/local/bin/dashboard
-COPY --chmod=0644 config/channels.yaml /app/config/channels.yaml
+COPY --from=builder /out/app/ /app/
 
 ENV CHANNELS_CONFIG_PATH=/app/config/channels.yaml DASHBOARD_PORT=8080
 
