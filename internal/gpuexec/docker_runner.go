@@ -998,7 +998,7 @@ func (r *DockerRunner) RunStage(ctx context.Context, spec StageSpec, heartbeat f
 		keepaliveDone = make(chan struct{})
 		go func() {
 			defer close(keepaliveDone)
-			ticker := time.NewTicker(r.cfg.HeartbeatInterval)
+			ticker := time.NewTicker(keepaliveTickInterval(r.cfg.HeartbeatInterval))
 			defer ticker.Stop()
 			for {
 				select {

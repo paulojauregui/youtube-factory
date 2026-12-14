@@ -142,7 +142,7 @@ const (
 	DefaultMinMemAvailableGiB = 80.0
 	// DefaultHeartbeatInterval is how often a running stage is expected to
 	// emit a progress signal.
-	DefaultHeartbeatInterval = 30 * time.Second
+	DefaultHeartbeatInterval = 15 * time.Second
 )
 
 // ExitClass groups the terminal outcomes of a GPU stage into the retry
@@ -152,6 +152,20 @@ const (
 // constants below or by ClassifyExitCode.
 // Post-conditions: the wire values are stable, lowercase ASCII and safe to
 // persist alongside a run record.
+// keepaliveTickInterval returns the polling cadence used by background heartbeat
+// keepalives so heartbeats fire before 1.5x interval elapses even after an
+// early stdout progress event.
+//
+// Pre-conditions: interval is strictly positive.
+// Post-conditions: returns at least 1ms and at most interval/2 (or 1ms).
+func keepaliveTickInterval(interval time.Duration) time.Duration {
+	tick := interval / 2
+	if tick < time.Millisecond {
+		return time.Millisecond
+	}
+	return tick
+}
+
 type ExitClass string
 
 // Exit codes a GPU stage is allowed to terminate with, and the exit classes

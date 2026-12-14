@@ -1185,3 +1185,79 @@ func TestDockerRunnerConcurrencyRace(t *testing.T) {
 		t.Errorf("heartbeats = 0, want at least one progress heartbeat per worker")
 	}
 }
+
+// TestDefaultHeartbeatIntervalAndKeepaliveTick verifies that the default heartbeat
+// cadence is 15s and that the background keepalive loop ticks at half-interval so
+// a silent gap after an early stdout event emits within 1.5x HeartbeatInterval.
+//
+// Pre-conditions: HeartbeatInterval=20ms and a Stream stub pausing 35ms after t=0 progress.
+// Post-conditions: DefaultHeartbeatInterval == 15s and at least 2 heartbeats fire before exit.
+func TestDefaultHeartbeatIntervalAndKeepaliveTick(t *testing.T) {
+	t.Parallel()
+
+	if DefaultHeartbeatInterval != 15*time.Second {
+		t.Fatalf("DefaultHeartbeatInterval = %v, want 15s", DefaultHeartbeatInterval)
+	}
+	if got := keepaliveTickInterval(DefaultHeartbeatInterval); got != 7500*time.Millisecond {
+		t.Fatalf("keepaliveTickInterval(15s) = %v, want 7.5s", got)
+	}
+	if got := keepaliveTickInterval(time.Millisecond); got != time.Millisecond {
+		t.Fatalf("keepaliveTickInterval(1ms) = %v, want 1ms", got)
+	}
+
+	spec := StageSpec{
+		RunID:          "run-ka-1",
+		Stage:          StageTTS,
+		SceneNumber:    1,
+		Image:          "ghcr.io/paulojauregui/youtube-factory-ml-tts:latest",
+		SpecS3Key:      "runs/run-ka-1/tts_spec.json",
+		ResultS3Key:    "runs/run-ka-1/tts_result.json",
+		ShmSizeGiB:     MinShmSizeGiB,
+		TimeoutSeconds: 60,
+	}
+	manifest := StageResultManifest{
+		ExitCode:        0,
+		DurationSeconds: 0.1,
+		PeakMemoryGiB:   6.2,
+		ModelUsed:       "orpheus",
+		Outputs:         map[string]StageOutputMeta{"narration": {Key: "runs/run-ka-1/narration.wav", SHA256: "abc", SizeBytes: 128}},
+	}
+	payload, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	store := &fakeResultStore{payloads: map[string][]byte{spec.ResultS3Key: payload}}
+	exec := &fakeCommandExecutor{
+		streamFn: func(_ context.Context, _ string, _ []string, onLine func(string)) (CmdResult, error) {
+			onLine(`{"type":"progress","stage":"tts","scene":1,"step":1,"total_steps":7,"mem_gib":6.2,"elapsed_sec":0.1}`)
+			time.Sleep(35 * time.Millisecond)
+			return CmdResult{ExitCode: 0}, nil
+		},
+	}
+	runner := newTestDockerRunner(
+		t,
+		"http://127.0.0.1:8000",
+		writeTestMemInfo(t, t.TempDir(), 90*1024*1024),
+		exec,
+		store,
+		WithNowFunc(time.Now),
+	)
+	runner.cfg.HeartbeatInterval = 20 * time.Millisecond
+
+	var mu sync.Mutex
+	hbCount := 0
+	if _, err := runner.RunStage(context.Background(), spec, func(string) {
+		mu.Lock()
+		hbCount++
+		mu.Unlock()
+	}); err != nil {
+		t.Fatalf("RunStage = %v, want nil", err)
+	}
+
+	mu.Lock()
+	got := hbCount
+	mu.Unlock()
+	if got < 2 {
+		t.Fatalf("heartbeat count = %d, want >= 2 within 1.5x interval", got)
+	}
+}

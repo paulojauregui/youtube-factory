@@ -1536,7 +1536,7 @@ func (r *K8sJobRunner) RunStage(ctx context.Context, spec StageSpec, heartbeat f
 		keepaliveDone = make(chan struct{})
 		go func() {
 			defer close(keepaliveDone)
-			ticker := time.NewTicker(interval)
+			ticker := time.NewTicker(keepaliveTickInterval(interval))
 			defer ticker.Stop()
 			for {
 				select {
