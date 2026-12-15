@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -15,6 +18,7 @@ from yt_aligner.aligner import (
     AlignerDataError,
     AlignerUnavailableError,
     AlignmentSegment,
+    FasterWhisperTranscriber,
     compute_wer,
     decode_audio_to_16khz_mono,
     reconcile_lexical_timings,
@@ -123,3 +127,67 @@ def test_reconcile_lexical_timings_preserves_tokens_and_interpolates() -> None:
     for w in words:
         assert 0.0 <= prev_end <= w.start < w.end <= 4.0
         prev_end = w.end
+
+
+
+def test_faster_whisper_cpu_fallback_when_ctranslate2_has_no_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify FasterWhisperTranscriber falls back to cpu/int8 when CTranslate2 lacks CUDA.
+
+    Pre-conditions: ctranslate2 reports 0 CUDA devices or raises not-compiled error on cuda.
+    Post-conditions: WhisperModel is invoked with device=cpu, compute_type=int8 keeping model_name.
+    """
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeSegment:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _FakeWhisperModel:
+        def __init__(self, model_name: str, device: str, compute_type: str) -> None:
+            calls.append((model_name, device, compute_type))
+            if device == "cuda":
+                raise RuntimeError("This CTranslate2 package was not compiled with CUDA support")
+
+        def transcribe(
+            self,
+            _audio: Any,
+            *,
+            language: str,
+            beam_size: int,
+            vad_filter: bool,
+        ) -> tuple[list[_FakeSegment], dict[str, str]]:
+            assert language == "en"
+            assert beam_size == 5
+            assert vad_filter is False
+            return [_FakeSegment("Hello"), _FakeSegment("world.")], {}
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+    fake_ct2_zero = types.ModuleType("ctranslate2")
+    fake_ct2_zero.get_cuda_device_count = lambda: 0  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2_zero)
+
+    audio = np.zeros(1600, dtype=np.float32)
+    out = FasterWhisperTranscriber().transcribe(
+        audio, language="en", model_name="large-v3-turbo", device="cuda", compute_type="float16"
+    )
+    assert out == "Hello world."
+    assert calls == [("large-v3-turbo", "cpu", "int8")]
+
+    calls.clear()
+    fake_ct2_one = types.ModuleType("ctranslate2")
+    fake_ct2_one.get_cuda_device_count = lambda: 1  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ctranslate2", fake_ct2_one)
+
+    out2 = FasterWhisperTranscriber().transcribe(
+        audio, language="en", model_name="large-v3-turbo", device="cuda", compute_type="float16"
+    )
+    assert out2 == "Hello world."
+    assert calls == [
+        ("large-v3-turbo", "cuda", "float16"),
+        ("large-v3-turbo", "cpu", "int8"),
+    ]
