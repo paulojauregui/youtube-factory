@@ -128,53 +128,105 @@ func (r *shortRunner) runDiscoveryAndScript(ctx workflow.Context) error {
 // Post-conditions: r.narrationKey, r.sentenceTimingsKey, r.wordTimingsKey,
 // r.subtitlesKey and r.thumbnailKey are set, every scene stores version 1 keyframes,
 // or an application error is returned.
+// withPausedLLM suspends the resident vLLM server before running fn on happy
+// and guarantees a disconnected RestoreLLMActivity cleanup on every exit path.
+//
+// Pre-conditions: ctx is an active workflow context; fn executes GPU stages on
+// TaskQueueGPU while unified memory is reclaimed from vLLM.
+// Post-conditions: returns any error from PauseLLMActivity or fn, or a wrapped
+// ErrRestoreLLMFailed when cleanup fails and fn otherwise succeeded.
+func (r *shortRunner) withPausedLLM(ctx workflow.Context, fn func(workflow.Context) error) (retErr error) {
+	pauseCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue:           TaskQueueGPU,
+		StartToCloseTimeout: PauseLLMStartToCloseTimeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    1 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumInterval:    30 * time.Second,
+			MaximumAttempts:    PauseLLMMaxAttempts,
+			NonRetryableErrorTypes: []string{
+				ErrTypeInvalidInput,
+			},
+		},
+	})
+	var pauseOut PauseLLMOutput
+	if err := workflow.ExecuteActivity(pauseCtx, batchGPUActs.PauseLLMActivity).Get(ctx, &pauseOut); err != nil {
+		return err
+	}
+
+	defer func() {
+		disconnCtx, cancel := workflow.NewDisconnectedContext(ctx)
+		defer cancel()
+		restoreCtx := workflow.WithActivityOptions(disconnCtx, workflow.ActivityOptions{
+			TaskQueue:              TaskQueueGPU,
+			ScheduleToCloseTimeout: RestoreLLMScheduleToCloseTimeout,
+			StartToCloseTimeout:    RestoreLLMStartToCloseTimeout,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval:    5 * time.Second,
+				BackoffCoefficient: 2.0,
+				MaximumInterval:    1 * time.Minute,
+				MaximumAttempts:    RestoreLLMMaxAttempts,
+			},
+		})
+		if err := workflow.ExecuteActivity(restoreCtx, batchGPUActs.RestoreLLMActivity, RestoreLLMInput{Mode: pauseOut.Mode}).Get(disconnCtx, nil); err != nil {
+			if retErr == nil {
+				retErr = fmt.Errorf("%w: %v", ErrRestoreLLMFailed, err)
+			}
+		}
+	}()
+
+	return fn(ctx)
+}
+
 func (r *shortRunner) runPreProd(ctx workflow.Context) error {
 	if err := r.syncState(ctx, db.RunStatePreProd, false, nil, nil); err != nil {
 		return err
 	}
 
-	var narrOut SynthesizeNarrationOutput
-	narrIn := SynthesizeNarrationInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, ScriptS3Key: r.scriptKey,
-		VoicePreset: r.in.Channel.VoicePreset, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
-		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.SynthesizeNarrationActivity, narrIn).Get(ctx, &narrOut); err != nil {
-		return err
-	}
-	r.narrationKey = narrOut.NarrationS3Key
-	r.sentenceTimingsKey = narrOut.SentenceTimingsS3Key
+	return r.withPausedLLM(ctx, func(ctx workflow.Context) error {
+		var narrOut SynthesizeNarrationOutput
+		narrIn := SynthesizeNarrationInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, ScriptS3Key: r.scriptKey,
+			VoicePreset: r.in.Channel.VoicePreset, BrandTokens: r.in.Channel.BrandTokens}
+		if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
+			ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.SynthesizeNarrationActivity, narrIn).Get(ctx, &narrOut); err != nil {
+			return err
+		}
+		r.narrationKey = narrOut.NarrationS3Key
+		r.sentenceTimingsKey = narrOut.SentenceTimingsS3Key
 
-	var subOut AlignSubtitlesOutput
-	subIn := AlignSubtitlesInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, AudioS3Key: r.narrationKey,
-		ScriptS3Key: r.scriptKey, SentenceTimingsS3Key: r.sentenceTimingsKey, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 5*time.Minute, 90*time.Second, 2,
-		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.AlignSubtitlesActivity, subIn).Get(ctx, &subOut); err != nil {
-		return err
-	}
-	r.wordTimingsKey = subOut.WordTimingsS3Key
-	r.subtitlesKey = subOut.SubtitlesS3Key
-	r.subtitlesVersion = 1
+		var subOut AlignSubtitlesOutput
+		subIn := AlignSubtitlesInput{WorkflowID: r.wfID, Attempt: 1, Version: 1, AudioS3Key: r.narrationKey,
+			ScriptS3Key: r.scriptKey, SentenceTimingsS3Key: r.sentenceTimingsKey, BrandTokens: r.in.Channel.BrandTokens}
+		if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 5*time.Minute, 90*time.Second, 2,
+			ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.AlignSubtitlesActivity, subIn).Get(ctx, &subOut); err != nil {
+			return err
+		}
+		r.wordTimingsKey = subOut.WordTimingsS3Key
+		r.subtitlesKey = subOut.SubtitlesS3Key
+		r.subtitlesVersion = 1
 
-	sceneNums := r.orderedSceneNumbers()
-	sceneVers := make(map[int]int, len(sceneNums))
-	for _, n := range sceneNums {
-		sceneVers[n] = 1
-	}
+		sceneNums := r.orderedSceneNumbers()
+		sceneVers := make(map[int]int, len(sceneNums))
+		for _, n := range sceneNums {
+			sceneVers[n] = 1
+		}
 
-	var kfOut GenerateKeyframesOutput
-	kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: 1, ScriptS3Key: r.scriptKey, SceneVersions: sceneVers,
-		SceneNumbers: sceneNums, ThumbnailVersion: 1, RenderThumbnail: true, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
-		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
-		return err
-	}
-	for _, n := range sceneNums {
-		st := r.scenes[n]
-		st.KeyframeVersion = 1
-		st.KeyframeS3Key = kfOut.KeyframeS3Keys[n]
-		r.scenes[n] = st
-	}
-	r.thumbnailKey = kfOut.ThumbnailS3Key
-	return nil
+		var kfOut GenerateKeyframesOutput
+		kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: 1, ScriptS3Key: r.scriptKey, SceneVersions: sceneVers,
+			SceneNumbers: sceneNums, ThumbnailVersion: 1, RenderThumbnail: true, BrandTokens: r.in.Channel.BrandTokens}
+		if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
+			ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
+			return err
+		}
+		for _, n := range sceneNums {
+			st := r.scenes[n]
+			st.KeyframeVersion = 1
+			st.KeyframeS3Key = kfOut.KeyframeS3Keys[n]
+			r.scenes[n] = st
+		}
+		r.thumbnailKey = kfOut.ThumbnailS3Key
+		return nil
+	})
 }
 
 // regenerateKeyframes renders a single scene keyframe at the next version.
@@ -190,17 +242,19 @@ func (r *shortRunner) regenerateKeyframes(ctx workflow.Context, sceneNum int, pr
 	}
 	st.KeyframeVersion++
 
-	var kfOut GenerateKeyframesOutput
-	kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: st.KeyframeVersion, ScriptS3Key: r.scriptKey,
-		SceneVersions: map[int]int{sceneNum: st.KeyframeVersion}, SceneNumbers: []int{sceneNum},
-		ThumbnailVersion: st.KeyframeVersion, RenderThumbnail: false, BrandTokens: r.in.Channel.BrandTokens}
-	if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
-		ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
-		return err
-	}
-	st.KeyframeS3Key = kfOut.KeyframeS3Keys[sceneNum]
-	r.scenes[sceneNum] = st
-	return nil
+	return r.withPausedLLM(ctx, func(ctx workflow.Context) error {
+		var kfOut GenerateKeyframesOutput
+		kfIn := GenerateKeyframesInput{WorkflowID: r.wfID, Attempt: st.KeyframeVersion, ScriptS3Key: r.scriptKey,
+			SceneVersions: map[int]int{sceneNum: st.KeyframeVersion}, SceneNumbers: []int{sceneNum},
+			ThumbnailVersion: st.KeyframeVersion, RenderThumbnail: false, BrandTokens: r.in.Channel.BrandTokens}
+		if err := workflow.ExecuteActivity(r.gpuCtx(ctx, 10*time.Minute, 90*time.Second, 2,
+			ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.GenerateKeyframesActivity, kfIn).Get(ctx, &kfOut); err != nil {
+			return err
+		}
+		st.KeyframeS3Key = kfOut.KeyframeS3Keys[sceneNum]
+		r.scenes[sceneNum] = st
+		return nil
+	})
 }
 
 // awaitVideoWindow blocks until the batch dispatch signal releases the run or a

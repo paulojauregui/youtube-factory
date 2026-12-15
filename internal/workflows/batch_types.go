@@ -29,8 +29,8 @@ const (
 	DefaultBatchPollInterval    = 30 * time.Second
 	DefaultBatchRunWaitTimeout  = 60 * time.Minute
 
-	RestoreLLMScheduleToCloseTimeout = 10 * time.Minute
-	RestoreLLMStartToCloseTimeout    = 3 * time.Minute
+	RestoreLLMScheduleToCloseTimeout = 15 * time.Minute
+	RestoreLLMStartToCloseTimeout    = 7 * time.Minute
 	RestoreLLMMaxAttempts            = 10
 	PauseLLMStartToCloseTimeout      = 2 * time.Minute
 	PauseLLMMaxAttempts              = 3

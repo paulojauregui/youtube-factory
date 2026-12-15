@@ -13,6 +13,7 @@ import (
 	"github.com/paulojauregui/youtube-factory/internal/broll"
 	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/db"
+	"github.com/paulojauregui/youtube-factory/internal/gpuexec"
 	"github.com/paulojauregui/youtube-factory/internal/notify"
 	"github.com/paulojauregui/youtube-factory/internal/s3store"
 	"github.com/paulojauregui/youtube-factory/internal/script"
@@ -432,6 +433,7 @@ type testWorkflowHarness struct {
 	Env              *testsuite.TestWorkflowEnvironment
 	CPU              *CPUActivities
 	GPU              *GPUActivities
+	BatchGPU         *BatchGPUActivities
 	mu               sync.Mutex
 	NotifyCalls      []NotifyReviewInput
 	RenderCalls      []RenderSceneVideoInput
@@ -454,10 +456,12 @@ func newTestHarness(t *testing.T) *testWorkflowHarness {
 	h.Env = h.Suite.NewTestWorkflowEnvironment()
 	h.CPU = &CPUActivities{}
 	h.GPU = &GPUActivities{}
+	h.BatchGPU = &BatchGPUActivities{}
 
 	h.Env.RegisterWorkflow(ProduceShortWorkflow)
 	h.Env.RegisterActivity(h.CPU)
 	h.Env.RegisterActivity(h.GPU)
+	h.Env.RegisterActivity(h.BatchGPU)
 
 	return h
 }
@@ -615,6 +619,12 @@ func registerDefaultHappyMocks(h *testWorkflowHarness) {
 			},
 			BGMS3Key: "bgm/synth.mp3",
 		}, nil)
+
+	h.Env.OnActivity(h.BatchGPU.PauseLLMActivity, mock.Anything).
+		Return(PauseLLMOutput{Mode: gpuexec.PauseModeSystemdStop}, nil)
+
+	h.Env.OnActivity(h.BatchGPU.RestoreLLMActivity, anyArgs()...).
+		Return(nil)
 
 	h.Env.OnActivity(h.GPU.SynthesizeNarrationActivity, anyArgs()...).
 		Return(SynthesizeNarrationOutput{
@@ -894,4 +904,134 @@ func TestProduceShort_OOMDowngrade_A14BTo5BToStock(t *testing.T) {
 	require.NotEmpty(t, h.CompositeCalls)
 	require.Greater(t, len(h.CompositeCalls[0].SceneClipS3Keys), 2)
 	require.Equal(t, "runs/wf/stock_candidates/scene_03_1.mp4", h.CompositeCalls[0].SceneClipS3Keys[2])
+}
+
+// TestProduceShortWorkflow_PauseAndRestoreLLMAroundPreProd_Success verifies
+// that PREPROD pauses the resident LLM before SynthesizeNarrationActivity and
+// restores it with the returned mode after GenerateKeyframesActivity.
+//
+// Pre-conditions: newTestHarness with ordered mock hooks for Pause/TTS/Align/Image/Restore.
+// Post-conditions: observed call order is pause -> tts -> align -> keyframes -> restore
+// and RestoreLLMActivity receives PauseModeSystemdStop.
+func TestProduceShortWorkflow_PauseAndRestoreLLMAroundPreProd_Success(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	var mu sync.Mutex
+	var order []string
+	var restoredModes []gpuexec.PauseMode
+
+	push := func(step string) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, step)
+	}
+
+	h.Env.OnActivity(h.BatchGPU.PauseLLMActivity, mock.Anything).
+		Return(func(_ context.Context) (PauseLLMOutput, error) {
+			push("pause")
+			return PauseLLMOutput{Mode: gpuexec.PauseModeSystemdStop}, nil
+		})
+	h.Env.OnActivity(h.GPU.SynthesizeNarrationActivity, anyArgs()...).
+		Return(func(_ context.Context, _ SynthesizeNarrationInput) (SynthesizeNarrationOutput, error) {
+			push("tts")
+			return SynthesizeNarrationOutput{
+				NarrationS3Key:       "runs/wf/narration_v1.wav",
+				SentenceTimingsS3Key: "runs/wf/sentence_timings.json",
+				ModelUsed:            "orpheus",
+			}, nil
+		})
+	h.Env.OnActivity(h.GPU.AlignSubtitlesActivity, anyArgs()...).
+		Return(func(_ context.Context, _ AlignSubtitlesInput) (AlignSubtitlesOutput, error) {
+			push("align")
+			return AlignSubtitlesOutput{
+				WordTimingsS3Key: "runs/wf/word_timings.json",
+				WERReportS3Key:   "runs/wf/wer_report.json",
+				SubtitlesS3Key:   "runs/wf/subtitles_v1.ass",
+			}, nil
+		})
+	h.Env.OnActivity(h.GPU.GenerateKeyframesActivity, anyArgs()...).
+		Return(func(_ context.Context, in GenerateKeyframesInput) (GenerateKeyframesOutput, error) {
+			push("keyframes")
+			keys := make(map[int]string, len(in.SceneNumbers))
+			for _, s := range in.SceneNumbers {
+				keys[s] = fmt.Sprintf("runs/wf/keyframes/scene_%02d_v1.png", s)
+			}
+			return GenerateKeyframesOutput{KeyframeS3Keys: keys, ThumbnailS3Key: "runs/wf/thumbnail_v1.png"}, nil
+		})
+	h.Env.OnActivity(h.BatchGPU.RestoreLLMActivity, anyArgs()...).
+		Return(func(_ context.Context, in RestoreLLMInput) error {
+			push("restore")
+			mu.Lock()
+			restoredModes = append(restoredModes, in.Mode)
+			mu.Unlock()
+			return nil
+		})
+
+	registerDefaultHappyMocks(h)
+
+	h.Env.RegisterDelayedCallback(func() {
+		h.Env.SignalWorkflow(SignalReadyForVideoWindow, ReadyForVideoWindowSignalPayload{
+			BatchWorkflowID: "batch-1", DispatchedAt: h.Env.Now(),
+		})
+	}, 1*time.Minute)
+
+	h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+	require.True(t, h.Env.IsWorkflowCompleted())
+	require.NoError(t, h.Env.GetWorkflowError())
+
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	gotModes := append([]gpuexec.PauseMode(nil), restoredModes...)
+	mu.Unlock()
+
+	require.Equal(t, []string{"pause", "tts", "align", "keyframes", "restore"}, gotOrder)
+	require.Equal(t, []gpuexec.PauseMode{gpuexec.PauseModeSystemdStop}, gotModes)
+}
+
+// TestProduceShortWorkflow_RestoresLLMOnPreProdFailure verifies that when a
+// PREPROD GPU stage fails, deferred RestoreLLMActivity still runs cleanly while
+// preserving the original stage error.
+//
+// Pre-conditions: SynthesizeNarrationActivity returns a non-retryable STAGE_DATA_ERR.
+// Post-conditions: PauseLLMActivity and RestoreLLMActivity each ran once, and the
+// workflow fails with the TTS error.
+func TestProduceShortWorkflow_RestoresLLMOnPreProdFailure(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	var mu sync.Mutex
+	pauseCalls := 0
+	restoreCalls := 0
+
+	h.Env.OnActivity(h.BatchGPU.PauseLLMActivity, mock.Anything).
+		Return(func(_ context.Context) (PauseLLMOutput, error) {
+			mu.Lock()
+			pauseCalls++
+			mu.Unlock()
+			return PauseLLMOutput{Mode: gpuexec.PauseModeSleepL2}, nil
+		})
+	h.Env.OnActivity(h.BatchGPU.RestoreLLMActivity, anyArgs()...).
+		Return(func(_ context.Context, in RestoreLLMInput) error {
+			mu.Lock()
+			restoreCalls++
+			mu.Unlock()
+			require.Equal(t, gpuexec.PauseModeSleepL2, in.Mode)
+			return nil
+		})
+	h.Env.OnActivity(h.GPU.SynthesizeNarrationActivity, anyArgs()...).
+		Return(SynthesizeNarrationOutput{}, temporal.NewNonRetryableApplicationError("tts failed", ErrTypeStageDataErr, nil))
+
+	registerDefaultHappyMocks(h)
+
+	h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+	require.True(t, h.Env.IsWorkflowCompleted())
+	err := h.Env.GetWorkflowError()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "tts failed")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, pauseCalls)
+	require.Equal(t, 1, restoreCalls)
 }

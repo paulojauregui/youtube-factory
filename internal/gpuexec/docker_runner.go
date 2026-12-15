@@ -39,7 +39,7 @@ const (
 	DefaultTmpfsSize       = "8g"
 	DefaultProbeTimeout    = 2 * time.Second
 	DefaultStopWaitTimeout = 60 * time.Second
-	DefaultRestoreTimeout  = 120 * time.Second
+	DefaultRestoreTimeout  = 6 * time.Minute
 	DefaultPollInterval    = 1 * time.Second
 	LockFileName           = "gpu-lock.json"
 	EnvFileName            = "s3.env"
