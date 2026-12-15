@@ -439,6 +439,17 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		require.ErrorAs(t, err, &appErr)
 		require.True(t, appErr.NonRetryable(), "stage data errors must not be retried")
 		require.Equal(t, ErrTypeStageDataErr, appErr.Type())
+
+		deps.runner.mu.Lock()
+		deps.runner.Err = gpuexec.ErrStageRetryable
+		deps.runner.mu.Unlock()
+
+		_, err = gpuActs.RenderSceneVideoActivity(ctx, in)
+		appErr = nil
+		require.Error(t, err)
+		require.ErrorAs(t, err, &appErr)
+		require.False(t, appErr.NonRetryable(), "stage unavailable errors must stay retryable")
+		require.Equal(t, ErrTypeStageUnavailable, appErr.Type())
 	})
 
 	t.Run("UploadYouTubeActivity_Errors", func(t *testing.T) {

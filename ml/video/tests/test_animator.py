@@ -249,3 +249,129 @@ def test_resolve_hf_cache_dir_prefers_hub_subdir(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub"
     hub_dir.mkdir()
     assert animator.resolve_hf_cache_dir(str(tmp_path)) == str(hub_dir)
+
+
+def test_spatial_modulus_alignment_and_wan22_backend_animate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify Wan2.2 32px spatial alignment and VideoDataError propagation.
+
+    Pre-conditions: fake torch and diffusers modules are injected into
+    ``sys.modules`` with ``vae_scale_factor_spatial=16`` and
+    ``patch_size=[1, 2, 2]`` (32px spatial modulus).
+    Post-conditions: ``720x1280`` is aligned up to ``736x1280`` for inference,
+    output frames are fitted back to ``(1280, 720, 3)`` uint8, and invalid
+    frame shapes raise ``VideoDataError`` rather than ``VideoUnavailableError``.
+    """
+    import types
+
+    import numpy as np
+    from PIL import Image
+
+    assert animator._align_up_to_multiple(720, 32) == 736
+    assert animator._align_up_to_multiple(1280, 32) == 1280
+    with pytest.raises(animator.VideoDataError):
+        animator._align_up_to_multiple(0, 32)
+
+    recorded: dict[str, Any] = {}
+    emit_bad_shape = [False]
+
+    class _FakeGenerator:
+        def __init__(self, device: str = "cpu") -> None:
+            self.device = device
+
+        def manual_seed(self, seed: int) -> _FakeGenerator:
+            self.seed = seed
+            return self
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: False,
+        max_memory_allocated=lambda: 0,
+        empty_cache=lambda: None,
+    )
+    fake_torch.Generator = _FakeGenerator  # type: ignore[attr-defined]
+
+    class _FakeVAE:
+        @classmethod
+        def from_pretrained(cls, *_args: Any, **_kwargs: Any) -> _FakeVAE:
+            return cls()
+
+    class _FakePipeline:
+        vae_scale_factor_spatial = 16
+        transformer = types.SimpleNamespace(
+            config=types.SimpleNamespace(patch_size=[1, 2, 2]),
+        )
+
+        @classmethod
+        def from_pretrained(cls, *_args: Any, **_kwargs: Any) -> _FakePipeline:
+            return cls()
+
+        def to(self, _device: str) -> _FakePipeline:
+            return self
+
+        def __call__(self, **kwargs: Any) -> Any:
+            recorded["image_size"] = kwargs["image"].size
+            recorded["width"] = kwargs["width"]
+            recorded["height"] = kwargs["height"]
+            if emit_bad_shape[0]:
+                frame = np.zeros((100, 100, 3), dtype=np.float32)
+            else:
+                frame = np.full((kwargs["height"], kwargs["width"], 3), 0.5, dtype=np.float32)
+            return types.SimpleNamespace(frames=[[frame] * kwargs["num_frames"]])
+
+    assert animator._resolve_spatial_multiple(_FakePipeline()) == 32
+    assert animator._resolve_spatial_multiple(types.SimpleNamespace()) == 16
+
+    fake_diffusers = types.ModuleType("diffusers")
+    fake_diffusers.AutoencoderKLWan = _FakeVAE  # type: ignore[attr-defined]
+    fake_diffusers.WanImageToVideoPipeline = _FakePipeline  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+
+    env_cfg = animator.ContainerEnvConfig.from_env(
+        {
+            "STAGE_SPEC_S3_KEY": "runs/r1/spec.json",
+            "STAGE_RESULT_S3_KEY": "runs/r1/result.json",
+            "S3_ENDPOINT": "http://seaweedfs-s3:8333",
+            "S3_BUCKET": "youtube-factory",
+            "S3_ACCESS_KEY": "AK",
+            "S3_SECRET_KEY": "SK",
+            "HF_HOME": str(tmp_path),
+        }
+    )
+    spec = animator.VideoStageSpec(
+        run_id="r1",
+        scene_number=1,
+        model_tier=animator.VideoModelTier.WAN22_TI2V_5B,
+        prompt="slow pan",
+        width=720,
+        height=1280,
+        num_inference_steps=30,
+        num_frames=17,
+        fps=16,
+        inputs=animator.VideoInputs(keyframe_s3_key="runs/r1/keyframes/scene_001.png"),
+        outputs=animator.VideoOutputs(clip_s3_key="runs/r1/clips/scene_001.mp4"),
+    )
+    reporter = ProgressReporter(
+        scene=1,
+        interval_sec=10.0,
+        stream=cast(Any, io.StringIO()),
+        memory_probe=lambda: 1.0,
+    )
+    backend = animator.Wan22DiffusersBackend("Wan-AI/Wan2.2-TI2V-5B-Diffusers", env_cfg)
+    keyframe = Image.new("RGB", (720, 1280), (10, 20, 30))
+
+    frames = backend.animate(keyframe, spec, reporter)
+    assert recorded["width"] == 736
+    assert recorded["height"] == 1280
+    assert recorded["image_size"] == (736, 1280)
+    assert len(frames) == 17
+    assert all(frame.shape == (1280, 720, 3) and frame.dtype == np.uint8 for frame in frames)
+
+    emit_bad_shape[0] = True
+    with pytest.raises(animator.VideoDataError):
+        backend.animate(keyframe, spec, reporter)

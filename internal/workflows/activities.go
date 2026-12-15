@@ -68,6 +68,7 @@ const (
 	// ApplicationError types for deterministic non-retryable classification.
 	ErrTypeInvalidInput      = "INVALID_INPUT"
 	ErrTypeStageDataErr      = "STAGE_DATA_ERR"
+	ErrTypeStageUnavailable  = "STAGE_UNAVAILABLE"
 	ErrTypeGPUOOM            = "GPU_OOM"
 	ErrTypeQuotaExceeded     = "QUOTA_EXCEEDED"
 	ErrTypeOAuthExpired      = "YT_OAUTH_EXPIRED"

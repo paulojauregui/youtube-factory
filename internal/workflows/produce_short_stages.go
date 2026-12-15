@@ -335,10 +335,14 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 		r.scenes[sceneNum] = st
 		return nil
 	}
-	if !isAppErrType(err, ErrTypeGPUOOM) {
+	switch {
+	case isAppErrType(err, ErrTypeGPUOOM):
+		r.appendDegraded(fmt.Sprintf("scene %d a14b oom -> downgraded to 5b", sceneNum))
+	case isAppErrType(err, ErrTypeStageUnavailable):
+		r.appendDegraded(fmt.Sprintf("scene %d a14b unavailable -> downgraded to 5b", sceneNum))
+	default:
 		return err
 	}
-	r.appendDegraded(fmt.Sprintf("scene %d a14b oom -> downgraded to 5b", sceneNum))
 
 	out, err = tryTier(VideoModelTier5B, 2)
 	if err == nil {
