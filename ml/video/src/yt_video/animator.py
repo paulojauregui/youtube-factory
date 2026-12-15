@@ -55,7 +55,7 @@ import numpy as np
 import numpy.typing as npt
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -1447,6 +1447,55 @@ def encode_frames_to_mp4(
     return output_path.read_bytes()
 
 
+def _align_up_to_multiple(value: int, multiple: int) -> int:
+    """Round a positive integer pixel dimension up to the nearest ``multiple``.
+
+    Pre-conditions: ``value >= 1`` and ``multiple >= 1``.
+    Post-conditions: returns the smallest integer ``>= value`` divisible by
+    ``multiple``; invalid arguments raise :class:`VideoDataError`.
+    """
+
+    if value < 1 or multiple < 1:
+        raise VideoDataError(
+            f"alignment inputs must be >= 1, got value={value}, multiple={multiple}",
+        )
+    return ((value + multiple - 1) // multiple) * multiple
+
+
+def _resolve_spatial_multiple(pipeline: Any) -> int:
+    """Resolve the required spatial pixel modulus for ``pipeline``.
+
+    Pre-conditions: ``pipeline`` is an initialized diffusers pipeline instance.
+    Post-conditions: returns ``vae_scale_factor_spatial * spatial_patch`` when
+    positive integer configuration values are available, defaulting to ``16``
+    when absent (resolving to ``32`` for Wan2.2-TI2V-5B with spatial scale 16
+    and ``patch_size=[1, 2, 2]``).
+    """
+
+    raw_vae = getattr(pipeline, "vae_scale_factor_spatial", None)
+    vae_factor = (
+        raw_vae
+        if isinstance(raw_vae, int) and not isinstance(raw_vae, bool) and raw_vae >= 1
+        else 16
+    )
+    transformer = getattr(pipeline, "transformer", None)
+    cfg = getattr(transformer, "config", None)
+    patch_size = getattr(cfg, "patch_size", None)
+    patch_spatial = 1
+    if isinstance(patch_size, int) and not isinstance(patch_size, bool) and patch_size >= 1:
+        patch_spatial = patch_size
+    elif isinstance(patch_size, Sequence) and not isinstance(patch_size, str | bytes):
+        spatial_axes = patch_size[1:] if len(patch_size) >= 3 else patch_size
+        valid = [
+            x
+            for x in spatial_axes
+            if isinstance(x, int) and not isinstance(x, bool) and x >= 1
+        ]
+        if valid:
+            patch_spatial = math.lcm(*valid)
+    return vae_factor * patch_spatial
+
+
 @runtime_checkable
 class VideoBackend(Protocol):
     """Protocol describing a pluggable video generation backend.
@@ -1544,12 +1593,21 @@ class Wan22DiffusersBackend:
             device = "cuda" if torch.cuda.is_available() else "cpu"
             pipeline.to(device)
 
+            spatial_multiple = _resolve_spatial_multiple(pipeline)
+            infer_w = _align_up_to_multiple(spec.width, spatial_multiple)
+            infer_h = _align_up_to_multiple(spec.height, spatial_multiple)
+            cond_image = (
+                keyframe
+                if (infer_w, infer_h) == keyframe.size
+                else ImageOps.fit(keyframe, (infer_w, infer_h), method=Image.Resampling.LANCZOS)
+            )
+
             result = pipeline(
-                image=keyframe,
+                image=cond_image,
                 prompt=spec.prompt,
                 negative_prompt=spec.negative_prompt,
-                height=spec.height,
-                width=spec.width,
+                height=infer_h,
+                width=infer_w,
                 num_frames=spec.num_frames,
                 num_inference_steps=spec.num_inference_steps,
                 guidance_scale=spec.guidance_scale,
@@ -1560,16 +1618,25 @@ class Wan22DiffusersBackend:
 
             raw_frames = result.frames[0]
             frames: list[npt.NDArray[np.uint8]] = []
+            expected_hwc = (spec.height, spec.width, 3)
+            infer_hwc = (infer_h, infer_w, 3)
             for raw in raw_frames:
                 arr = np.asarray(raw)
                 if arr.dtype != np.uint8:
                     arr = np.clip(arr.astype(np.float32) * 255.0, 0.0, 255.0)
                 arr = np.ascontiguousarray(arr, dtype=np.uint8)
-                if arr.ndim != 3 or tuple(arr.shape) != (spec.height, spec.width, 3):
+                if arr.ndim != 3 or tuple(arr.shape) not in {expected_hwc, infer_hwc}:
                     raise VideoDataError(
                         f"unexpected generated frame shape {arr.shape!r} "
                         f"for scene {spec.scene_number}",
                     )
+                if (arr.shape[1], arr.shape[0]) != (spec.width, spec.height):
+                    fitted = ImageOps.fit(
+                        Image.fromarray(arr),
+                        (spec.width, spec.height),
+                        method=Image.Resampling.LANCZOS,
+                    )
+                    arr = np.ascontiguousarray(np.asarray(fitted), dtype=np.uint8)
                 frames.append(arr)
 
             try:
@@ -1580,6 +1647,8 @@ class Wan22DiffusersBackend:
                 observed = max(observed, float(torch.cuda.max_memory_allocated()) / _BYTES_PER_GIB)
             self._peak_mem_gib = max(self._peak_mem_gib, float(observed))
             return frames
+        except VideoDataError:
+            raise
         except Exception as exc:
             if is_oom_error(exc):
                 if torch.cuda.is_available():

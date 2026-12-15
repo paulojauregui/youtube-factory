@@ -79,11 +79,12 @@ const (
 // Post-conditions: a nil err yields nil; an error chain matching
 // gpuexec.ErrStageOOM yields a non-retryable application error of type
 // ErrTypeGPUOOM, one matching gpuexec.ErrStageNonRetryable yields
-// ErrTypeStageDataErr, and one matching gpuexec.ErrInvalidSpec yields
-// ErrTypeInvalidInput, each preserving the original error as the application
-// error cause so errors.Is still matches the gpuexec sentinel; every other error
-// (gpuexec.ErrStageRetryable, transient S3 or network faults) is returned
-// verbatim so Temporal retries it up to the activity's MaximumAttempts. The
+// ErrTypeStageDataErr, one matching gpuexec.ErrInvalidSpec yields
+// ErrTypeInvalidInput, and one matching gpuexec.ErrStageRetryable yields a
+// retryable ApplicationError of type ErrTypeStageUnavailable so Temporal can
+// still retry it while workflows can also distinguish unavailable stages after
+// retries exhaust, each preserving the original error as cause; every other
+// error (transient S3 or network faults) is returned verbatim. The
 // returned messages never contain credentials.
 func classifyGPUStageError(err error) error {
 	if err == nil {
@@ -96,6 +97,8 @@ func classifyGPUStageError(err error) error {
 		return temporal.NewNonRetryableApplicationError(err.Error(), ErrTypeStageDataErr, err)
 	case errors.Is(err, gpuexec.ErrInvalidSpec):
 		return temporal.NewNonRetryableApplicationError(err.Error(), ErrTypeInvalidInput, err)
+	case errors.Is(err, gpuexec.ErrStageRetryable):
+		return temporal.NewApplicationErrorWithCause(err.Error(), ErrTypeStageUnavailable, err)
 	default:
 		return err
 	}

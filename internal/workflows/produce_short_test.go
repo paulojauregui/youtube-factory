@@ -906,6 +906,47 @@ func TestProduceShort_OOMDowngrade_A14BTo5BToStock(t *testing.T) {
 	require.Equal(t, "runs/wf/stock_candidates/scene_03_1.mp4", h.CompositeCalls[0].SceneClipS3Keys[2])
 }
 
+// TestProduceShort_UnavailableDowngrade_A14BTo5B verifies that an unavailable
+// A14B model (ErrTypeStageUnavailable) downgrades scene rendering to 5B.
+//
+// Pre-conditions: newTestHarness with A14B mocked to return a retryable
+// ErrTypeStageUnavailable error and default happy mocks for 5B.
+// Post-conditions: the workflow completes, scene 2 renders on 5B, provenance is
+// "mixed", and DegradedReason records the unavailable downgrade.
+func TestProduceShort_UnavailableDowngrade_A14BTo5B(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+
+	unavailable := func(msg string) error {
+		return temporal.NewApplicationError(msg, ErrTypeStageUnavailable)
+	}
+
+	h.Env.OnActivity(h.GPU.RenderSceneVideoActivity, mock.Anything,
+		mock.MatchedBy(func(in RenderSceneVideoInput) bool {
+			return in.SceneNumber == 2 && in.ModelTier == VideoModelTierA14B
+		})).Return(RenderSceneVideoOutput{}, unavailable("model unavailable offline")).Twice()
+
+	registerDefaultHappyMocks(h)
+
+	h.Env.RegisterDelayedCallback(func() {
+		h.Env.SignalWorkflow(SignalReadyForVideoWindow, ReadyForVideoWindowSignalPayload{
+			BatchWorkflowID: "batch-1", DispatchedAt: h.Env.Now(),
+		})
+	}, 1*time.Minute)
+
+	h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+
+	require.True(t, h.Env.IsWorkflowCompleted())
+	require.NoError(t, h.Env.GetWorkflowError())
+
+	var out ProduceShortOutput
+	require.NoError(t, h.Env.GetWorkflowResult(&out))
+	require.Equal(t, db.RunStatePublished, out.FinalState)
+	require.Equal(t, "mixed", out.RenderProvenance)
+	require.Contains(t, out.DegradedReason, "scene 2 a14b unavailable -> downgraded to 5b")
+}
+
 // TestProduceShortWorkflow_PauseAndRestoreLLMAroundPreProd_Success verifies
 // that PREPROD pauses the resident LLM before SynthesizeNarrationActivity and
 // restores it with the returned mode after GenerateKeyframesActivity.
