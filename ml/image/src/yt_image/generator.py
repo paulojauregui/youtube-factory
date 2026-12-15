@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -823,6 +823,18 @@ def _host_memory_gib() -> float:
     return float(resident_pages * page_size) / float(_GIB)
 
 
+def _align_up_to_multiple(value: int, multiple: int = 16) -> int:
+    """Round a positive dimension up to the nearest multiple.
+
+    Pre-conditions: `value >= 1` and `multiple >= 1`.
+    Post-conditions: returns the smallest integer `>= value` divisible by `multiple`.
+    """
+    if value < 1 or multiple < 1:
+        raise ValueError("dimension and alignment multiple must be positive integers")
+    remainder = value % multiple
+    return value if remainder == 0 else value + (multiple - remainder)
+
+
 class FluxDiffusersBackend:
     """FLUX backend that defers every torch/diffusers import to first use.
 
@@ -945,23 +957,27 @@ class FluxDiffusersBackend:
     ) -> Image.Image:
         """Denoise one image deterministically from `seed`.
 
-        Pre-conditions: `prompt` is non-empty; geometry matches the spec.
-        Post-conditions: returns an RGB PIL image; OOM releases the CUDA cache
-            and raises ImageOutOfMemoryError, other faults raise
-            ImageTransientError.
+        Pre-conditions: `prompt` is non-empty; `width >= 1` and `height >= 1`.
+        Post-conditions: returns an RGB PIL image matching `(width, height)`; OOM
+            releases the CUDA cache and raises ImageOutOfMemoryError, other faults
+            raise ImageTransientError.
         """
         self._ensure_loaded()
         pipeline = self._pipeline
         if pipeline is None:
             raise ImageTransientError(f"image backend '{self.model_id}' is not loaded")
         torch = self._torch()
+        target_w = int(width)
+        target_h = int(height)
+        infer_w = _align_up_to_multiple(target_w, 16)
+        infer_h = _align_up_to_multiple(target_h, 16)
         try:
             generator = torch.Generator(device=self._device).manual_seed(int(seed))
             with torch.no_grad():
                 result: Any = pipeline(
                     prompt=prompt,
-                    width=int(width),
-                    height=int(height),
+                    width=infer_w,
+                    height=infer_h,
                     num_inference_steps=int(num_inference_steps),
                     guidance_scale=float(guidance_scale),
                     generator=generator,
@@ -972,6 +988,12 @@ class FluxDiffusersBackend:
             if images is None or len(images) == 0:
                 raise ImageTransientError("image backend returned no images")
             converted: Image.Image = images[0].convert("RGB")
+            if converted.size != (target_w, target_h):
+                converted = ImageOps.fit(
+                    converted,
+                    (target_w, target_h),
+                    method=Image.Resampling.LANCZOS,
+                )
         except ImageStageError:
             raise
         except Exception as exc:
