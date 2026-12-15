@@ -34,6 +34,7 @@ from yt_aligner.aligner import (
     run_from_env,
 )
 from yt_aligner.ass_writer import validate_ass_safe_zone
+from yt_aligner.pipeline import _parse_sentence_timing_hints
 
 SAMPLE_RATE = 16_000
 NARRATION = "Hello world from Spark."
@@ -232,3 +233,43 @@ def test_module_entrypoint_no_circular_import() -> None:
     )
     assert pipe_proc.returncode == 0, pipe_proc.stderr
     assert pipe_proc.stdout.strip() == "OK"
+
+
+
+def test_parse_tts_sentence_timings_manifest_aliases() -> None:
+    """Verify _parse_sentence_timing_hints accepts ml/tts start_sec/end_sec manifests.
+
+    Pre-conditions: payload mirrors ml/tts SentenceTimingsManifest JSON structure.
+    Post-conditions: parses start_sec/end_sec into SentenceTimingHint.start/.end cleanly.
+    """
+    payload = json.dumps(
+        {
+            "run_id": "run-tts-1",
+            "model_used": "canopylabs/orpheus-3b-0.1-ft",
+            "voice_preset": "leo",
+            "sample_rate_hz": 24000,
+            "total_samples": 30000,
+            "total_duration_sec": 1.25,
+            "sentences": [
+                {
+                    "index": 0,
+                    "scene_number": 1,
+                    "sentence_index_in_scene": 0,
+                    "text": "Rome was not built in a day.",
+                    "start_sec": 0.0,
+                    "end_sec": 1.25,
+                    "duration_sec": 1.25,
+                    "start_sample": 0,
+                    "end_sample": 30000,
+                    "char_count": 28,
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    hints = _parse_sentence_timing_hints(payload, "runs/run-tts-1/ml/tts/sentence_timings_v1.json")
+    assert len(hints) == 1
+    assert hints[0].text == "Rome was not built in a day."
+    assert hints[0].start == 0.0
+    assert hints[0].end == 1.25
+    assert hints[0].scene_number == 1

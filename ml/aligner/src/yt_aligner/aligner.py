@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 import numpy as np
 import soundfile
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 EXIT_OK: int = 0
 EXIT_DATAERR: int = 65
@@ -241,17 +241,18 @@ class SentenceTimingHint(BaseModel):
 
     Pre-conditions:
         ``text`` is the sentence as spoken and ``end >= start`` with both
-        values expressed in seconds from the start of the audio asset.
+        values expressed in seconds (accepted via ``start``/``start_sec`` and
+        ``end``/``end_sec`` aliases).
     Post-conditions:
-        Fields are stored verbatim; ``scene_number`` defaults to ``1`` and
-        unknown extra fields are ignored.
+        Fields are stored verbatim on ``.start`` and ``.end``; ``scene_number``
+        defaults to ``1`` and unknown extra fields are ignored.
     """
 
     model_config = ConfigDict(extra="ignore")
 
     text: str
-    start: float
-    end: float
+    start: float = Field(validation_alias=AliasChoices("start", "start_sec"))
+    end: float = Field(validation_alias=AliasChoices("end", "end_sec"))
     scene_number: int = 1
 
 
