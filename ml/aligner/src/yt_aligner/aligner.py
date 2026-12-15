@@ -21,6 +21,7 @@ Post-conditions:
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
 import subprocess
@@ -740,6 +741,43 @@ class Transcriber(Protocol):
         ...
 
 
+def _ctranslate2_cuda_available() -> bool:
+    """Report whether CTranslate2 exposes at least one CUDA device.
+
+    Pre-conditions: callable at runtime before ``WhisperModel(..., device="cuda")``.
+    Post-conditions: returns True only when ``ctranslate2.get_cuda_device_count() > 0``;
+        returns False when missing or compiled without CUDA support.
+    """
+    try:
+        ct2: Any = importlib.import_module("ctranslate2")
+        count_fn = getattr(ct2, "get_cuda_device_count", None)
+        if not callable(count_fn):
+            return False
+        return int(count_fn()) > 0
+    except Exception:
+        return False
+
+
+def _is_ctranslate2_cuda_unsupported(exc: BaseException) -> bool:
+    """Detect a CPU-only CTranslate2 CUDA failure anywhere in an exception chain.
+
+    Pre-conditions: ``exc`` is an exception caught during WhisperModel construction/inference.
+    Post-conditions: returns True when ``not compiled with cuda support`` appears in the chain.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if "not compiled with cuda support" in str(current).lower():
+            return True
+        pending.append(current.__cause__)
+        pending.append(current.__context__)
+    return False
+
+
 class FasterWhisperTranscriber:
     """``faster_whisper`` backed :class:`Transcriber` with lazy model loading.
 
@@ -749,9 +787,10 @@ class FasterWhisperTranscriber:
         through the configured HF cache.
     Post-conditions:
         Instances are stateless, import ``faster_whisper`` only inside
-        :meth:`transcribe` (so module import stays cheap and side-effect free)
-        and translate backend failures into :class:`AlignerOOMError` or
-        :class:`AlignerUnavailableError`.
+        :meth:`transcribe` (so module import stays cheap and side-effect free),
+        automatically fall back to CPU ``int8`` when CTranslate2 lacks CUDA
+        support (e.g. aarch64 PyPI wheels) and translate backend failures into
+        :class:`AlignerOOMError` or :class:`AlignerUnavailableError`.
     """
 
     def transcribe(
@@ -771,37 +810,54 @@ class FasterWhisperTranscriber:
         Post-conditions:
             Returns the non-empty segment texts, stripped and joined by single
             spaces, transcribed with ``beam_size=5`` and VAD filtering disabled
-            so no narration is dropped. Raises :class:`AlignerOOMError` when the
-            failure chain indicates memory exhaustion and
-            :class:`AlignerUnavailableError` otherwise (including a missing
-            ``faster_whisper`` installation).
+            so no narration is dropped. Falls back cleanly to ``cpu``/``int8``
+            when ``device=="cuda"`` is unsupported by CTranslate2, and raises
+            :class:`AlignerOOMError` or :class:`AlignerUnavailableError` on fault.
         """
+
+        effective_device = device
+        effective_compute_type = compute_type
+        if device == "cuda" and not _ctranslate2_cuda_available():
+            effective_device = "cpu"
+            effective_compute_type = "int8"
 
         try:
             from faster_whisper import WhisperModel
 
-            model = WhisperModel(model_name, device=device, compute_type=compute_type)
-            segments, _info = model.transcribe(
-                audio,
-                language=language,
-                beam_size=5,
-                vad_filter=False,
-            )
-            pieces: list[str] = []
-            for segment in segments:
-                text = str(segment.text).strip()
-                if text:
-                    pieces.append(text)
-            return " ".join(pieces)
+            def _run(dev: str, ctype: str) -> str:
+                model = WhisperModel(model_name, device=dev, compute_type=ctype)
+                segments, _info = model.transcribe(
+                    audio,
+                    language=language,
+                    beam_size=5,
+                    vad_filter=False,
+                )
+                pieces: list[str] = []
+                for segment in segments:
+                    text = str(segment.text).strip()
+                    if text:
+                        pieces.append(text)
+                return " ".join(pieces)
+
+            try:
+                return _run(effective_device, effective_compute_type)
+            except Exception as exc:
+                if effective_device == "cuda" and _is_ctranslate2_cuda_unsupported(exc):
+                    effective_device = "cpu"
+                    effective_compute_type = "int8"
+                    return _run(effective_device, effective_compute_type)
+                raise
         except AlignerError:
             raise
         except Exception as exc:
             if _is_cuda_oom(exc):
                 raise AlignerOOMError(
-                    f"faster-whisper ({model_name}) exhausted its memory budget on {device}: {exc}",
+                    f"faster-whisper ({model_name}) exhausted its memory budget"
+                    f" on {effective_device}: {exc}",
                 ) from exc
             raise AlignerUnavailableError(
-                f"faster-whisper transcription failed with {model_name} on {device}: {exc}",
+                f"faster-whisper transcription failed with {model_name}"
+                f" on {effective_device}: {exc}",
             ) from exc
 
 
