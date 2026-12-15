@@ -862,3 +862,89 @@ def test_resolve_hf_cache_dir_and_flux2_klein_pipeline(
 
     assert captured["model_id"] == DEFAULT_MODEL_FLUX2_KLEIN
     assert captured["kwargs"]["cache_dir"] == str(hub_dir)
+def test_flux_backend_aligns_width_to_16_and_fits_exact_canvas(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    returned_sizes: list[tuple[int, int]] = [(1088, 1920), (1072, 1920)]
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    class _FakeFlux2KleinPipeline:
+        @classmethod
+        def from_pretrained(cls, _model_id: str, **_kwargs: Any) -> _FakeFlux2KleinPipeline:
+            return cls()
+
+        def to(self, _device: str) -> _FakeFlux2KleinPipeline:
+            return self
+
+        def __call__(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            out_w, out_h = returned_sizes.pop(0)
+            return types.SimpleNamespace(
+                images=[Image.new("RGB", (out_w, out_h), color=(24, 48, 72))]
+            )
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_available=lambda: False,
+        empty_cache=lambda: None,
+    )
+    fake_torch.Generator = lambda device="cpu": types.SimpleNamespace(  # type: ignore[attr-defined]
+        manual_seed=lambda _seed: f"gen:{device}"
+    )
+    fake_torch.no_grad = lambda: _NoGrad()  # type: ignore[attr-defined]
+
+    fake_diffusers = types.ModuleType("diffusers")
+    fake_diffusers.Flux2KleinPipeline = _FakeFlux2KleinPipeline  # type: ignore[attr-defined]
+    fake_diffusers.Flux2Pipeline = object  # type: ignore[attr-defined]
+    fake_diffusers.FluxPipeline = object  # type: ignore[attr-defined]
+    fake_diffusers.DiffusionPipeline = object  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+
+    env_cfg = ContainerEnvConfig(
+        stage_spec_s3_key="runs/r/stage_spec.json",
+        stage_result_s3_key="runs/r/stage_result.json",
+        s3_endpoint="http://s3.local:8333",
+        s3_bucket="yt",
+        s3_access_key=SecretStr("ak"),
+        s3_secret_key=SecretStr("sk"),
+        hf_home=str(tmp_path),
+    )
+    spec = ImageStageSpec.model_validate(_base_spec())
+    backend = FluxDiffusersBackend(spec, env_cfg)
+
+    first = backend.generate_image(
+        prompt="dramatic portrait",
+        width=1080,
+        height=1920,
+        seed=42,
+        num_inference_steps=4,
+        guidance_scale=1.0,
+    )
+    second = backend.generate_image(
+        prompt="dramatic portrait",
+        width=1080,
+        height=1920,
+        seed=43,
+        num_inference_steps=4,
+        guidance_scale=1.0,
+    )
+
+    assert calls[0]["width"] == 1088
+    assert calls[0]["height"] == 1920
+    assert calls[1]["width"] == 1088
+    assert calls[1]["height"] == 1920
+    assert first.size == (1080, 1920)
+    assert first.mode == "RGB"
+    assert second.size == (1080, 1920)
+    assert second.mode == "RGB"
