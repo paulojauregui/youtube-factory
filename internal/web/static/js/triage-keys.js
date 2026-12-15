@@ -373,6 +373,8 @@
       if (act === "approve") { ev.preventDefault(); queueApproval(); return; }
       if (act === "reject") { ev.preventDefault(); focusReason(); return; }
     }
+    var sig = origin.closest("[data-signal=\"approve_script\"], [data-signal=\"approve_publish\"]");
+    if (sig) { ev.preventDefault(); queueApproval(); return; }
     var token = origin.closest(".word-token[data-start]");
     if (token) { seekTo(token); }
   }
