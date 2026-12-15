@@ -2075,6 +2075,57 @@ func TestChannelsTopicsRunsReviewsAndMetrics(t *testing.T) {
 		}
 	})
 
+	t.Run("UpdateRun persists artifact keys and terminal state", func(t *testing.T) {
+		log := &queryLog{}
+		pool := &mockPool{execFn: func(query string, args ...any) (pgconn.CommandTag, error) {
+			log.add(query, args...)
+			return commandTag(1), nil
+		}}
+		st := newTestStore(t, pool)
+		topicID := int64(391)
+		scriptKey := "runs/wf-1/script_v1.json"
+		thumbKey := "runs/wf-1/thumbnail_v1.png"
+		wtKey := "runs/wf-1/word_timings.json"
+		exp := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+		if err := st.UpdateRun(ctx, Run{
+			WorkflowID:          "wf-1",
+			TopicID:             &topicID,
+			State:               RunStateAwaitingScriptGate,
+			GateVersion:         1,
+			ScriptS3Key:         &scriptKey,
+			ThumbnailS3Key:      &thumbKey,
+			WordTimingsS3Key:    &wtKey,
+			ActiveSceneVersions: json.RawMessage(`{"1":{"keyframe_version":1}}`),
+			RenderProvenance:    "pending",
+			ExpiresAt:           &exp,
+		}); err != nil {
+			t.Fatalf("UpdateRun: %v%s", err, log.dump())
+		}
+		args := log.argsFor("UPDATE runs")
+		if len(args) != 17 {
+			t.Fatalf("UpdateRun args = %d, want 17%s", len(args), log.dump())
+		}
+		if got := fmt.Sprint(args[1]); got != string(RunStateAwaitingScriptGate) {
+			t.Errorf("state arg = %q, want %q", got, string(RunStateAwaitingScriptGate))
+		}
+		if s, ok := argString(args[4]); !ok || s != scriptKey {
+			t.Errorf("script_s3_key arg = %#v, want %q", args[4], scriptKey)
+		}
+		if term, ok := args[16].(bool); !ok || term {
+			t.Errorf("terminal arg = %#v, want false", args[16])
+		}
+
+		missPool := &mockPool{execFn: func(query string, args ...any) (pgconn.CommandTag, error) {
+			return commandTag(0), nil
+		}}
+		if err := newTestStore(t, missPool).UpdateRun(ctx, Run{WorkflowID: "missing", State: RunStateFailed}); !errors.Is(err, ErrNotFound) {
+			t.Errorf("UpdateRun missing = %v, want ErrNotFound", err)
+		}
+		if err := st.UpdateRun(ctx, Run{State: RunStateFailed}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("UpdateRun empty id = %v, want ErrInvalidInput", err)
+		}
+	})
+
 	t.Run("ListRunsByState", func(t *testing.T) {
 		pool := &mockPool{queryFn: func(query string, args ...any) (pgx.Rows, error) {
 			if len(args) == 0 || fmt.Sprint(args[0]) != string(RunStateQuotaDeferred) {

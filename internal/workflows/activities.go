@@ -401,6 +401,8 @@ type RunRepository interface {
 	GetRun(ctx context.Context, workflowID string) (db.Run, error)
 	// UpdateRunState persists a state transition with an optional error message.
 	UpdateRunState(ctx context.Context, workflowID string, state db.RunState, errMsg *string) error
+	// UpdateRun persists a state transition together with run artifacts and metadata.
+	UpdateRun(ctx context.Context, run db.Run) error
 	// RecordReviewDecision persists a reviewer decision and returns the stored row.
 	RecordReviewDecision(ctx context.Context, decision db.ReviewDecision) (db.ReviewDecision, error)
 	// GetChannelByID returns the channel with the given primary key.

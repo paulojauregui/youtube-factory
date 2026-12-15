@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -548,5 +549,51 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		require.ErrorAs(t, err, &appErr)
 		require.True(t, appErr.NonRetryable(), "a malformed ASS header must not be retried")
 		require.Equal(t, ErrTypeSafeZoneViolation, appErr.Type())
+	})
+
+	t.Run("UpdateRunStateActivity_PersistsArtifacts", func(t *testing.T) {
+		t.Parallel()
+
+		cpuActs, _, deps := newUnitActivitySet(t, "")
+		wfID := "short-history-20261215-abcdef123456"
+		exp := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+		topicID := int64(391)
+
+		require.NoError(t, cpuActs.UpdateRunStateActivity(ctx, UpdateRunStateInput{
+			WorkflowID:      wfID,
+			ChannelID:       1,
+			CreateIfMissing: true,
+			State:           db.RunStateDiscovering,
+			GateVersion:     1,
+		}))
+
+		activeJSON := json.RawMessage(`{"1":{"scene_number":1,"keyframe_version":1,"keyframe_s3_key":"runs/` + wfID + `/keyframes/scene_01_v1.png"}}`)
+		require.NoError(t, cpuActs.UpdateRunStateActivity(ctx, UpdateRunStateInput{
+			WorkflowID:          wfID,
+			ChannelID:           1,
+			TopicID:             &topicID,
+			State:               db.RunStateAwaitingScriptGate,
+			GateVersion:         1,
+			ScriptS3Key:         "runs/" + wfID + "/script_v1.json",
+			ThumbnailS3Key:      "runs/" + wfID + "/thumbnail_v1.png",
+			WordTimingsS3Key:    "runs/" + wfID + "/word_timings.json",
+			ActiveSceneVersions: activeJSON,
+			RenderProvenance:    "pending",
+			ExpiresAt:           &exp,
+		}))
+
+		stored, err := deps.repo.GetRun(ctx, wfID)
+		require.NoError(t, err)
+		require.Equal(t, db.RunStateAwaitingScriptGate, stored.State)
+		require.NotNil(t, stored.TopicID)
+		require.Equal(t, topicID, *stored.TopicID)
+		require.NotNil(t, stored.ScriptS3Key)
+		require.Equal(t, "runs/"+wfID+"/script_v1.json", *stored.ScriptS3Key)
+		require.NotNil(t, stored.ThumbnailS3Key)
+		require.Equal(t, "runs/"+wfID+"/thumbnail_v1.png", *stored.ThumbnailS3Key)
+		require.NotNil(t, stored.WordTimingsS3Key)
+		require.Equal(t, "runs/"+wfID+"/word_timings.json", *stored.WordTimingsS3Key)
+		require.JSONEq(t, string(activeJSON), string(stored.ActiveSceneVersions))
+		require.NotNil(t, stored.ExpiresAt)
 	})
 }

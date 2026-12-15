@@ -697,20 +697,38 @@ func detailStatusBadge(state db.RunState) DetailBadge {
 // buildDetailScenes projects a script's scenes into the scene rail model.
 // Pre-conditions: sc may be nil; rawVersions may be empty or malformed JSON; selectedScene is a 1-based scene number and token an optional media token.
 // Post-conditions: nil or scene-less scripts yield (nil, nil, "--"); otherwise every scene carries cumulative mm:ss offsets, an active version from the persisted map (default "v1"), a matching keyframe URL and exactly one Selected row (unmatched selections fall back to the first scene), alongside that row and the total duration label.
+type rawSceneVersionEntry struct {
+	KeyframeVersion int    `json:"keyframe_version"`
+	KeyframeS3Key   string `json:"keyframe_s3_key"`
+}
+
 func buildDetailScenes(wfID string, sc *script.ShortScript, rawVersions json.RawMessage, token string, selectedScene int, degraded bool) ([]DetailSceneView, *DetailSceneView, string) {
 	if sc == nil || len(sc.Scenes) == 0 {
 		return nil, nil, "--"
 	}
-	versions := map[string]string{}
-	_ = json.Unmarshal(rawVersions, &versions)
+	legacyVersions := map[string]string{}
+	_ = json.Unmarshal(rawVersions, &legacyVersions)
+	structuredVersions := map[string]rawSceneVersionEntry{}
+	_ = json.Unmarshal(rawVersions, &structuredVersions)
 
 	scenes := make([]DetailSceneView, 0, len(sc.Scenes))
 	selIdx := 0
 	totalSec := 0
 	for i, s := range sc.Scenes {
-		ver := versions[strconv.Itoa(s.SceneNumber)]
+		key := strconv.Itoa(s.SceneNumber)
+		ver := legacyVersions[key]
+		relPath := ""
+		if entry, ok := structuredVersions[key]; ok {
+			if entry.KeyframeVersion > 0 {
+				ver = fmt.Sprintf("v%d", entry.KeyframeVersion)
+			}
+			relPath = stripRunPrefix(wfID, strings.TrimSpace(entry.KeyframeS3Key))
+		}
 		if ver == "" {
 			ver = "v1"
+		}
+		if relPath == "" {
+			relPath = fmt.Sprintf("keyframes/scene_%02d_%s.png", s.SceneNumber, ver)
 		}
 		scene := DetailSceneView{
 			Number:            s.SceneNumber,
@@ -722,7 +740,7 @@ func buildDetailScenes(wfID string, sc *script.ShortScript, rawVersions json.Raw
 			DurationFormatted: formatMMSS(s.DurationSec),
 			ActiveVersion:     ver,
 			VersionPills:      []string{ver},
-			KeyframeURL:       MediaURL(wfID, fmt.Sprintf("keyframes/scene_%02d_%s.png", s.SceneNumber, ver), token, false),
+			KeyframeURL:       MediaURL(wfID, relPath, token, false),
 			IsDegraded:        degraded,
 		}
 		if s.SceneNumber == selectedScene {

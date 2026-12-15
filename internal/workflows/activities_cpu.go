@@ -392,8 +392,8 @@ func newRunFromStateInput(in UpdateRunStateInput) db.Run {
 // non-empty; when in.CreateIfMissing is true in.ChannelID must be positive;
 // in.ActiveSceneVersions must be valid JSON when present.
 // Post-conditions: with in.CreateIfMissing the activity inserts a complete run row
-// through Repo.CreateRun, otherwise it applies Repo.UpdateRunState with the given
-// state and error message, and when in.Decision is non-nil it records exactly one
+// through Repo.CreateRun, otherwise it updates state, error message and populated
+// artifacts through Repo.UpdateRun, and when in.Decision is non-nil it records exactly one
 // Repo.RecordReviewDecision afterwards; it returns a wrapped error for any
 // repository failure (retryable) and ErrInvalidConfig or ErrInvalidInput for
 // unusable input; it never writes to S3 and never logs artefact contents.
@@ -414,7 +414,7 @@ func (a *CPUActivities) UpdateRunStateActivity(ctx context.Context, in UpdateRun
 		if err := a.repo.CreateRun(ctx, newRunFromStateInput(in)); err != nil {
 			return fmt.Errorf("workflows: create run %q: %w", in.WorkflowID, err)
 		}
-	} else if err := a.repo.UpdateRunState(ctx, in.WorkflowID, in.State, in.ErrorMessage); err != nil {
+	} else if err := a.repo.UpdateRun(ctx, newRunFromStateInput(in)); err != nil {
 		return fmt.Errorf("workflows: update run %q state: %w", in.WorkflowID, err)
 	}
 	if in.Decision != nil {
