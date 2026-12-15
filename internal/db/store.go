@@ -1220,6 +1220,79 @@ WHERE workflow_id = $1`,
 	return nil
 }
 
+// UpdateRun persists a workflow state transition together with any populated
+// artifact keys, scene versions and gate metadata.
+//
+// Pre-conditions: run.WorkflowID != "" and run.State != "".
+// Post-conditions:
+//   - state, expires_at, quota_deferred_until and error_message are written directly
+//     (allowing clears when nil); topic_id, gate_version, artifact keys,
+//     render_provenance, degraded_reason and yt_video_id preserve existing column
+//     values when the incoming field is nil or zero/empty; active_scene_versions
+//     preserves the existing JSONB when incoming JSON is empty or "{}".
+//   - completed_at is stamped once with NOW() when run.State.IsTerminal() is true.
+//   - Returns ErrNotFound when no row matched run.WorkflowID or a foreign key fails.
+func (s *Store) UpdateRun(ctx context.Context, run Run) error {
+	if strings.TrimSpace(run.WorkflowID) == "" {
+		return fmt.Errorf("%w: empty workflow id", ErrInvalidInput)
+	}
+	if run.State == "" {
+		return fmt.Errorf("%w: empty run state", ErrInvalidInput)
+	}
+	var rawScenes []byte
+	if trimmed := strings.TrimSpace(string(run.ActiveSceneVersions)); trimmed != "" && trimmed != "{}" {
+		rawScenes = []byte(trimmed)
+	}
+	terminal := run.State.IsTerminal()
+	tag, err := s.pool.Exec(ctx, `
+UPDATE runs
+SET state = $2,
+    gate_version = CASE WHEN $3 > 0 THEN $3 ELSE gate_version END,
+    topic_id = COALESCE($4, topic_id),
+    script_s3_key = COALESCE($5, script_s3_key),
+    final_s3_key = COALESCE($6, final_s3_key),
+    thumbnail_s3_key = COALESCE($7, thumbnail_s3_key),
+    contact_sheet_s3_key = COALESCE($8, contact_sheet_s3_key),
+    word_timings_s3_key = COALESCE($9, word_timings_s3_key),
+    active_scene_versions = COALESCE($10, active_scene_versions),
+    render_provenance = COALESCE(NULLIF($11, ''), render_provenance),
+    degraded_reason = COALESCE($12, degraded_reason),
+    expires_at = $13,
+    quota_deferred_until = $14,
+    yt_video_id = COALESCE($15, yt_video_id),
+    error_message = $16,
+    completed_at = CASE WHEN $17::boolean THEN COALESCE(completed_at, NOW()) ELSE completed_at END
+WHERE workflow_id = $1`,
+		run.WorkflowID,
+		string(run.State),
+		run.GateVersion,
+		run.TopicID,
+		run.ScriptS3Key,
+		run.FinalS3Key,
+		run.ThumbnailS3Key,
+		run.ContactSheetS3Key,
+		run.WordTimingsS3Key,
+		rawScenes,
+		run.RenderProvenance,
+		run.DegradedReason,
+		run.ExpiresAt,
+		run.QuotaDeferredUntil,
+		run.YTVideoID,
+		run.ErrorMessage,
+		terminal,
+	)
+	if err != nil {
+		if isForeignKeyViolation(err) {
+			return fmt.Errorf("%w: update run %s: missing topic", ErrNotFound, run.WorkflowID)
+		}
+		return fmt.Errorf("db: update run: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: run %s", ErrNotFound, run.WorkflowID)
+	}
+	return nil
+}
+
 // ListRunsByState returns runs in one state in dispatch order.
 //
 // Pre-conditions: state != "" and limit > 0.

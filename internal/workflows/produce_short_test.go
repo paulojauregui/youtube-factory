@@ -343,6 +343,63 @@ func (f *fakeRunRepository) UpdateRunState(_ context.Context, workflowID string,
 	return nil
 }
 
+// UpdateRun implements RunRepository: it merges populated artifacts/metadata and
+// stamps state, expires_at, quota_deferred_until and error_message onto the stored run.
+//
+// Pre-conditions: incoming.WorkflowID and incoming.State must be non-empty.
+// Post-conditions: stored run reflects the transition and latest populated artifact keys.
+func (f *fakeRunRepository) UpdateRun(_ context.Context, incoming db.Run) error {
+	if f.UpdateStateErr != nil {
+		return f.UpdateStateErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	run, ok := f.Runs[incoming.WorkflowID]
+	if !ok {
+		run = db.Run{WorkflowID: incoming.WorkflowID}
+	}
+	run.State = incoming.State
+	run.ErrorMessage = incoming.ErrorMessage
+	run.ExpiresAt = incoming.ExpiresAt
+	run.QuotaDeferredUntil = incoming.QuotaDeferredUntil
+	if incoming.GateVersion > 0 {
+		run.GateVersion = incoming.GateVersion
+	}
+	if incoming.TopicID != nil {
+		run.TopicID = incoming.TopicID
+	}
+	if incoming.ScriptS3Key != nil {
+		run.ScriptS3Key = incoming.ScriptS3Key
+	}
+	if incoming.FinalS3Key != nil {
+		run.FinalS3Key = incoming.FinalS3Key
+	}
+	if incoming.ThumbnailS3Key != nil {
+		run.ThumbnailS3Key = incoming.ThumbnailS3Key
+	}
+	if incoming.ContactSheetS3Key != nil {
+		run.ContactSheetS3Key = incoming.ContactSheetS3Key
+	}
+	if incoming.WordTimingsS3Key != nil {
+		run.WordTimingsS3Key = incoming.WordTimingsS3Key
+	}
+	if len(incoming.ActiveSceneVersions) > 0 && string(incoming.ActiveSceneVersions) != "{}" {
+		run.ActiveSceneVersions = incoming.ActiveSceneVersions
+	}
+	if incoming.RenderProvenance != "" {
+		run.RenderProvenance = incoming.RenderProvenance
+	}
+	if incoming.DegradedReason != nil {
+		run.DegradedReason = incoming.DegradedReason
+	}
+	if incoming.YTVideoID != nil {
+		run.YTVideoID = incoming.YTVideoID
+	}
+	f.Runs[incoming.WorkflowID] = run
+	f.Transitions = append(f.Transitions, stateTransition{WorkflowID: incoming.WorkflowID, State: incoming.State})
+	return nil
+}
+
 // RecordReviewDecision stores the decision and stamps an incrementing ID.
 func (f *fakeRunRepository) RecordReviewDecision(_ context.Context, decision db.ReviewDecision) (db.ReviewDecision, error) {
 	f.mu.Lock()

@@ -551,6 +551,17 @@ func TestDetailViewModelQuotaDeferredAndScenes(t *testing.T) {
 		t.Error("TimeoutActionHint is empty")
 	}
 
+	structuredSnap := detailBaseSnapshot(db.RunStateAwaitingScriptGate, now.Add(2*time.Hour))
+	structuredSnap.Run.ActiveSceneVersions = json.RawMessage(`{"1":{"keyframe_version":2,"keyframe_s3_key":"runs/wf-1/keyframes/scene_01_v2.png"},"2":{"keyframe_version":1,"keyframe_s3_key":"runs/wf-1/keyframes/scene_02_v1.png"}}`)
+	structuredSnap.Script = detailValidScript()
+	structuredData := BuildDetailPageData(structuredSnap, detailBaseQuery(1), MediaToken{Token: "tok"}, now, loc, false)
+	if structuredData.SelectedScene == nil || structuredData.SelectedScene.ActiveVersion != "v2" {
+		t.Fatalf("structured ActiveVersion = %#v, want v2", structuredData.SelectedScene)
+	}
+	if !strings.Contains(structuredData.SelectedScene.KeyframeURL, "/api/runs/wf-1/media/keyframes/scene_01_v2.png?token=tok") {
+		t.Errorf("structured KeyframeURL = %q, want scene_01_v2.png", structuredData.SelectedScene.KeyframeURL)
+	}
+
 	for _, raw := range []string{`{"1":"v2","2":"stock_1"}`, `{bad`} {
 		run := detailBaseSnapshot(db.RunStateAwaitingFinalReview, time.Time{})
 		run.Run.FinalS3Key = detailStrPtr("runs/wf-1/final_v1.mp4")
