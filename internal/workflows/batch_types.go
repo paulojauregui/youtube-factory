@@ -27,7 +27,7 @@ const (
 	DefaultBatchHardEndMinutePT = 45
 	DefaultBatchMaxShorts       = 6
 	DefaultBatchPollInterval    = 30 * time.Second
-	DefaultBatchRunWaitTimeout  = 60 * time.Minute
+	DefaultBatchRunWaitTimeout  = 120 * time.Minute
 
 	RestoreLLMScheduleToCloseTimeout = 15 * time.Minute
 	RestoreLLMStartToCloseTimeout    = 7 * time.Minute

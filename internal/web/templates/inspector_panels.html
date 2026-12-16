@@ -69,7 +69,7 @@
   <div class="card">
     {{if eq .GateStage "script"}}
     <form class="min-w-0" method="post" action="{{.ApproveScriptEndpoint}}" hx-post="{{.ApproveScriptEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
-      <input type="hidden" name="defer_undo" value="true">
+      <input type="hidden" name="defer_undo" value="false">
       <input type="hidden" name="undo_window_sec" value="{{.UndoWindowSec}}">
       <input type="hidden" name="gate_version" value="{{.GateVersion}}">
       <button type="submit" class="btn btn--approve btn--touch" data-signal="approve_script">
@@ -81,7 +81,7 @@
 
     {{if eq .GateStage "final"}}
     <form class="min-w-0" method="post" action="{{.ApprovePublishEndpoint}}" hx-post="{{.ApprovePublishEndpoint}}" hx-target="#signal-feedback" hx-swap="outerHTML">
-      <input type="hidden" name="defer_undo" value="true">
+      <input type="hidden" name="defer_undo" value="false">
       <input type="hidden" name="undo_window_sec" value="{{.UndoWindowSec}}">
       <input type="hidden" name="gate_version" value="{{.GateVersion}}">
       <button type="submit" class="btn btn--approve btn--touch" data-signal="approve_publish">
