@@ -54,6 +54,7 @@ _CLAUSE_DELIMITERS: frozenset[str] = frozenset({";", ":", ",", "\u2014"})
 _DASH_DELIMITER: str = " - "
 _OOM_MARKERS: tuple[str, ...] = ("out of memory", "cudnn_status_alloc_failed")
 
+ORPHEUS_BEGIN_OF_TEXT: int = 128000
 ORPHEUS_START_OF_HUMAN: int = 128259
 ORPHEUS_END_OF_TEXT: int = 128009
 ORPHEUS_END_OF_HUMAN: int = 128260
@@ -86,13 +87,20 @@ def decode_orpheus_snac_tokens(
     """Unpack Orpheus-3B audio tokens into three 24 kHz SNAC codebook streams.
 
     Pre-conditions: ``token_ids`` is an integer sequence emitted after the prompt prefix.
-    Post-conditions: returns ``(layer_1, layer_2, layer_3)`` with every code clamped to
-        ``[0, 4095]`` and frame ratios ``1 : 2 : 4``; raises ``TTSTransientError`` if fewer
-        than one complete 7-token frame precedes ``ORPHEUS_END_OF_SPEECH``.
+    Post-conditions: slices after the last ``ORPHEUS_START_OF_SPEECH`` token if present,
+        returns ``(layer_1, layer_2, layer_3)`` with every code clamped to ``[0, 4095]`` and
+        frame ratios ``1 : 2 : 4`` before ``ORPHEUS_END_OF_SPEECH``; raises ``TTSTransientError``
+        if fewer than one complete 7-token frame is present.
     """
+    ints = [int(raw_tok) for raw_tok in token_ids]
+    last_sos = -1
+    for idx, tok in enumerate(ints):
+        if tok == ORPHEUS_START_OF_SPEECH:
+            last_sos = idx
+    if last_sos >= 0:
+        ints = ints[last_sos + 1 :]
     codes: list[int] = []
-    for raw_tok in token_ids:
-        tok = int(raw_tok)
+    for tok in ints:
         if tok == ORPHEUS_END_OF_SPEECH:
             break
         if tok >= ORPHEUS_AUDIO_TOKENS_START:
@@ -1173,18 +1181,20 @@ class OrpheusTTSBackend(_BaseTransformersTTSBackend):
         """
         if not callable(getattr(tokenizer, "encode", None)):
             return super()._encode_inputs(torch, tokenizer, text, voice_preset, device)
-        prompt_text = f"{voice_preset}: {text}"
+        voice_name = (
+            voice_preset.split(":", 1)[-1].strip() or self._spec.resolved_voice_name
+        )
+        prompt_text = f"{voice_name}: {text}"
         encoded_ids = [
             int(tok)
             for tok in tokenizer.encode(prompt_text, add_special_tokens=False)
         ]
         prompt_ids = [
             ORPHEUS_START_OF_HUMAN,
+            ORPHEUS_BEGIN_OF_TEXT,
             *encoded_ids,
             ORPHEUS_END_OF_TEXT,
             ORPHEUS_END_OF_HUMAN,
-            ORPHEUS_START_OF_AI,
-            ORPHEUS_START_OF_SPEECH,
         ]
         input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
         attention_mask = torch.ones_like(input_ids)
