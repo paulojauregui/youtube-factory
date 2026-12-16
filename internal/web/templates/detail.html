@@ -38,13 +38,14 @@
   {{- if .IsDegraded}}
   <div class="state-banner state-banner--degraded" role="status" aria-live="polite">
     <p class="panel__title">Degraded Output</p>
-    <p class="min-w-0">{{if .DegradedReason}}{{.DegradedReason}}{{else}}One or more stages completed at reduced fidelity.{{end}}</p>
     {{- if .DegradedReasons}}
     <ul class="min-w-0">
       {{- range .DegradedReasons}}
       <li class="mono-tnum">{{.}}</li>
       {{- end}}
     </ul>
+    {{- else}}
+    <p class="min-w-0">{{if .DegradedReason}}{{.DegradedReason}}{{else}}One or more stages completed at reduced fidelity.{{end}}</p>
     {{- end}}
   </div>
   {{- end}}

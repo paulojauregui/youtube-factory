@@ -43,12 +43,12 @@ from yt_tts.config import (
 )
 from yt_tts.synthesizer import (
     ORPHEUS_AUDIO_TOKENS_START,
+    ORPHEUS_BEGIN_OF_TEXT,
     ORPHEUS_END_OF_HUMAN,
     ORPHEUS_END_OF_SPEECH,
     ORPHEUS_END_OF_TEXT,
     ORPHEUS_PAD_TOKEN_ID,
     ORPHEUS_SNAC_CODEBOOK_SIZE,
-    ORPHEUS_START_OF_AI,
     ORPHEUS_START_OF_HUMAN,
     ORPHEUS_START_OF_SPEECH,
     OrpheusTTSBackend,
@@ -796,7 +796,7 @@ def test_decode_orpheus_snac_tokens_unpacks_frames_and_rejects_empty() -> None:
     ]
     trailing_partial = [offset + 99, offset + step + 88]
     l1, l2, l3 = decode_orpheus_snac_tokens(
-        [100, *frame, *trailing_partial, ORPHEUS_END_OF_SPEECH, offset + 5]
+        [100, ORPHEUS_START_OF_SPEECH, *frame, *trailing_partial, ORPHEUS_END_OF_SPEECH, offset + 5]
     )
     assert l1 == [11]
     assert l2 == [22, 55]
@@ -950,7 +950,7 @@ def test_orpheus_backend_prompt_generation_and_snac_decode(
     spec = TTSStageSpec.model_validate(_spec_payload())
     backend = OrpheusTTSBackend(spec, env_cfg)
 
-    pcm = backend.synthesize_chunk("Hello world.", "leo", 7)
+    pcm = backend.synthesize_chunk("Hello world.", "orpheus:leo", 7)
 
     assert captured["tok_kwargs"]["cache_dir"] == str(hub_dir)
     assert captured["lm_kwargs"]["cache_dir"] == str(hub_dir)
@@ -962,12 +962,11 @@ def test_orpheus_backend_prompt_generation_and_snac_decode(
     assert gen_kwargs["pad_token_id"] == ORPHEUS_PAD_TOKEN_ID
     assert gen_kwargs["input_ids"].tolist()[0] == [
         ORPHEUS_START_OF_HUMAN,
+        ORPHEUS_BEGIN_OF_TEXT,
         42,
         43,
         ORPHEUS_END_OF_TEXT,
         ORPHEUS_END_OF_HUMAN,
-        ORPHEUS_START_OF_AI,
-        ORPHEUS_START_OF_SPEECH,
     ]
     assert captured["snac_codes"] == [[1], [2, 5], [3, 4, 6, 7]]
     assert pcm.ndim == 1

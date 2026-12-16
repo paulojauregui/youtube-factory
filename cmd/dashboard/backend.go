@@ -217,6 +217,15 @@ func (b *dashboardBackend) LoadDetailSnapshot(ctx context.Context, wfID string) 
 			snap.TopicTitle = sc.Title
 		}
 	}
+	if b.s3 != nil && wfID != "" {
+		var rep struct {
+			WER float64 `json:"wer"`
+		}
+		if _, err := b.s3.GetJSON(ctx, fmt.Sprintf("runs/%s/ml/aligner/wer_report_v1.json", wfID), &rep); err == nil {
+			pct := rep.WER * 100.0
+			snap.WERPercent = &pct
+		}
+	}
 
 	return snap, nil
 }
