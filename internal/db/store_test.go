@@ -2087,6 +2087,7 @@ func TestChannelsTopicsRunsReviewsAndMetrics(t *testing.T) {
 		thumbKey := "runs/wf-1/thumbnail_v1.png"
 		wtKey := "runs/wf-1/word_timings.json"
 		exp := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
+		finalSize := int64(41604548)
 		if err := st.UpdateRun(ctx, Run{
 			WorkflowID:          "wf-1",
 			TopicID:             &topicID,
@@ -2098,12 +2099,13 @@ func TestChannelsTopicsRunsReviewsAndMetrics(t *testing.T) {
 			ActiveSceneVersions: json.RawMessage(`{"1":{"keyframe_version":1}}`),
 			RenderProvenance:    "pending",
 			ExpiresAt:           &exp,
+			FinalSizeBytes:      &finalSize,
 		}); err != nil {
 			t.Fatalf("UpdateRun: %v%s", err, log.dump())
 		}
 		args := log.argsFor("UPDATE runs")
-		if len(args) != 17 {
-			t.Fatalf("UpdateRun args = %d, want 17%s", len(args), log.dump())
+		if len(args) != 18 {
+			t.Fatalf("UpdateRun args = %d, want 18%s", len(args), log.dump())
 		}
 		if got := fmt.Sprint(args[1]); got != string(RunStateAwaitingScriptGate) {
 			t.Errorf("state arg = %q, want %q", got, string(RunStateAwaitingScriptGate))
@@ -2113,6 +2115,23 @@ func TestChannelsTopicsRunsReviewsAndMetrics(t *testing.T) {
 		}
 		if term, ok := args[16].(bool); !ok || term {
 			t.Errorf("terminal arg = %#v, want false", args[16])
+		}
+		if sz, ok := args[17].(*int64); !ok || sz == nil || *sz != finalSize {
+			t.Errorf("final_size_bytes arg = %#v, want %d", args[17], finalSize)
+		}
+		if err := st.UpdateRun(ctx, Run{
+			WorkflowID: "wf-1",
+			State:      RunStatePublished,
+		}); err != nil {
+			t.Fatalf("UpdateRun nil FinalSizeBytes: %v%s", err, log.dump())
+		}
+		calls := log.snapshot()
+		if len(calls) < 2 {
+			t.Fatalf("expected second UpdateRun entry")
+		}
+		secondArgs := calls[len(calls)-1].args
+		if sz, ok := secondArgs[17].(*int64); !ok || sz != nil {
+			t.Errorf("second final_size_bytes arg = %#v, want nil to preserve COALESCE value", secondArgs[17])
 		}
 
 		missPool := &mockPool{execFn: func(query string, args ...any) (pgconn.CommandTag, error) {

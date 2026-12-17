@@ -51,6 +51,9 @@ type ProduceShortInput struct {
 	// PrivacyStatus is the YouTube privacy state to publish with. Empty falls
 	// back to the configured default.
 	PrivacyStatus string
+	// PreferredVideoModelTier selects the initial video generation tier for scene
+	// clips. Empty defaults to VideoModelTierA14B for backward compatibility.
+	PreferredVideoModelTier VideoModelTier
 }
 
 // ProduceShortOutput is the terminal result of ProduceShortWorkflow. It reports
@@ -190,6 +193,7 @@ type shortRunner struct {
 	contactSheetKey    string
 	bgmKey             string
 	finalKey           string
+	finalSizeBytes     int64
 	ytVideoID          string
 	provenance         string
 	finalVersion       int
@@ -318,6 +322,10 @@ func (r *shortRunner) syncState(ctx workflow.Context, state db.RunState, create 
 	if r.topic.ID > 0 {
 		topicID := r.topic.ID
 		input.TopicID = &topicID
+	}
+	if r.finalSizeBytes > 0 {
+		sz := r.finalSizeBytes
+		input.FinalSizeBytes = &sz
 	}
 	return workflow.ExecuteActivity(r.cpuCtx(ctx, 30*time.Second, 0, 3), cpuActs.UpdateRunStateActivity, input).Get(ctx, nil)
 }

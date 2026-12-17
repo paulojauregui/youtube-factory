@@ -21,6 +21,7 @@ from yt_aligner.aligner import (
     FasterWhisperTranscriber,
     compute_wer,
     decode_audio_to_16khz_mono,
+    normalize_wer_tokens,
     reconcile_lexical_timings,
 )
 
@@ -72,6 +73,56 @@ def test_decode_audio_to_16khz_mono_real_ffmpeg_and_errors(tmp_path: Path) -> No
     with pytest.raises(AlignerUnavailableError) as exc2:
         decode_audio_to_16khz_mono(wav_path, ffmpeg_bin="nonexistent-ffmpeg-xyz")
     assert exc2.value.exit_code == EXIT_UNAVAILABLE
+
+
+def test_normalize_wer_tokens_canonicalizes_spoken_numbers_and_years() -> None:
+    """Verify spoken years and cardinals match written numerals without altering prose."""
+    assert normalize_wer_tokens("In nineteen fourteen the ships arrived") == [
+        "in",
+        "1914",
+        "the",
+        "ships",
+        "arrived",
+    ]
+    assert normalize_wer_tokens("nineteen forty three and nineteen oh six") == [
+        "1943",
+        "and",
+        "1906",
+    ]
+    assert normalize_wer_tokens("nineteen hundred") == ["1900"]
+    assert normalize_wer_tokens("nineteen hundred forty three") == ["1943"]
+    assert normalize_wer_tokens("in twenty twenty six") == ["in", "2026"]
+    assert normalize_wer_tokens("two thousand twenty four and two thousand six") == [
+        "2024",
+        "and",
+        "2006",
+    ]
+    assert normalize_wer_tokens("forty two ships and three hundred fifty sailors") == [
+        "42",
+        "ships",
+        "and",
+        "350",
+        "sailors",
+    ]
+    assert normalize_wer_tokens("a ship won't turn around for one and two") == [
+        "a",
+        "ship",
+        "won't",
+        "turn",
+        "around",
+        "for",
+        "1",
+        "and",
+        "2",
+    ]
+
+    report_year = compute_wer(
+        "The sea attacked England in nineteen fourteen",
+        "The sea attacked England in 1914",
+        model="whisper-test",
+    )
+    assert report_year.wer == 0.0
+    assert report_year.flagged is False
 
 
 def test_compute_wer_thresholds_and_empty_reference() -> None:

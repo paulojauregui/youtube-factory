@@ -1261,7 +1261,8 @@ SET state = $2,
     quota_deferred_until = $14,
     yt_video_id = COALESCE($15, yt_video_id),
     error_message = $16,
-    completed_at = CASE WHEN $17::boolean THEN COALESCE(completed_at, NOW()) ELSE completed_at END
+    completed_at = CASE WHEN $17::boolean THEN COALESCE(completed_at, NOW()) ELSE completed_at END,
+    final_size_bytes = COALESCE($18, final_size_bytes)
 WHERE workflow_id = $1`,
 		run.WorkflowID,
 		string(run.State),
@@ -1280,6 +1281,7 @@ WHERE workflow_id = $1`,
 		run.YTVideoID,
 		run.ErrorMessage,
 		terminal,
+		run.FinalSizeBytes,
 	)
 	if err != nil {
 		if isForeignKeyViolation(err) {
