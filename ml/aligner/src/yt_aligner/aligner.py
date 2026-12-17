@@ -504,19 +504,246 @@ def decode_audio_to_16khz_mono(audio_path: Path, ffmpeg_bin: str = "ffmpeg") -> 
         tmp_path.unlink(missing_ok=True)
 
 
+_UNIT_WORDS: dict[str, int] = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+}
+
+_TEEN_WORDS: dict[str, int] = {
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+
+_TENS_WORDS: dict[str, int] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
+
+_SCALE_WORDS: dict[str, int] = {
+    "billion": 1_000_000_000,
+    "million": 1_000_000,
+    "thousand": 1_000,
+}
+
+
+def _parse_two_digit_word(tokens: list[str], idx: int) -> tuple[int, int] | None:
+    """Parse a spoken integer in ``0..99`` starting at ``idx`` if present.
+
+    Pre-conditions:
+        ``tokens`` contains lower-case word tokens and ``0 <= idx <= len(tokens)``.
+    Post-conditions:
+        Returns ``(value, next_idx)`` when a valid cardinal word or tens+unit
+        pair starts at ``idx``, or ``None`` without mutating ``tokens``.
+    """
+
+    if idx >= len(tokens):
+        return None
+    tok = tokens[idx]
+    if tok in _UNIT_WORDS:
+        return _UNIT_WORDS[tok], idx + 1
+    if tok in _TEEN_WORDS:
+        return _TEEN_WORDS[tok], idx + 1
+    if tok in _TENS_WORDS:
+        val = _TENS_WORDS[tok]
+        next_idx = idx + 1
+        if (
+            next_idx < len(tokens)
+            and tokens[next_idx] in _UNIT_WORDS
+            and _UNIT_WORDS[tokens[next_idx]] > 0
+        ):
+            val += _UNIT_WORDS[tokens[next_idx]]
+            next_idx += 1
+        return val, next_idx
+    return None
+
+
+def _parse_under_thousand(tokens: list[str], idx: int) -> tuple[int, int] | None:
+    """Parse a spoken integer under 1,000 (including ``NN hundred ...``) at ``idx``.
+
+    Pre-conditions:
+        ``tokens`` contains lower-case word tokens and ``0 <= idx <= len(tokens)``.
+    Post-conditions:
+        Returns ``(value, next_idx)`` for cardinals such as ``42``, ``105``, or
+        ``1900`` (``nineteen hundred``), or ``None`` if ``idx`` does not start
+        with a cardinal number word.
+    """
+
+    head = _parse_two_digit_word(tokens, idx)
+    if head is None:
+        return None
+    val, next_idx = head
+    if next_idx < len(tokens) and tokens[next_idx] == "hundred" and 1 <= val <= 99:
+        val *= 100
+        next_idx += 1
+        tail_idx = next_idx
+        if tail_idx < len(tokens) and tokens[tail_idx] == "and":
+            tail_idx += 1
+            tail = _parse_two_digit_word(tokens, tail_idx)
+            if tail is not None and tail[0] > 0:
+                return val + tail[0], tail[1]
+            return val, next_idx
+        tail = _parse_two_digit_word(tokens, next_idx)
+        if tail is not None and tail[0] > 0:
+            return val + tail[0], tail[1]
+    return val, next_idx
+
+
+def _parse_cardinal_number(tokens: list[str], idx: int) -> tuple[int, int] | None:
+    """Parse a multi-scale spoken English cardinal integer starting at ``idx``.
+
+    Pre-conditions:
+        ``tokens`` contains lower-case word tokens and ``0 <= idx <= len(tokens)``.
+    Post-conditions:
+        Returns ``(value, next_idx)`` for cardinals using decreasing scales
+        (``billion``, ``million``, ``thousand``) and optional ``and`` connectors
+        between a scale and a sub-hundred remainder, or ``None`` when no
+        cardinal begins at ``idx``.
+    """
+
+    chunk = _parse_under_thousand(tokens, idx)
+    if chunk is None:
+        return None
+    val, next_idx = chunk
+    if next_idx >= len(tokens) or tokens[next_idx] not in _SCALE_WORDS:
+        return val, next_idx
+
+    total = 0
+    prev_scale = 10_000_000_000
+    cur_val = val
+    pos = next_idx
+    while pos < len(tokens) and tokens[pos] in _SCALE_WORDS:
+        scale = _SCALE_WORDS[tokens[pos]]
+        if scale >= prev_scale or cur_val == 0:
+            break
+        total += cur_val * scale
+        prev_scale = scale
+        pos += 1
+        if pos >= len(tokens):
+            return total, pos
+        rem_pos = pos
+        had_and = False
+        if tokens[rem_pos] == "and":
+            had_and = True
+            rem_pos += 1
+        rem = _parse_under_thousand(tokens, rem_pos)
+        if rem is None:
+            if had_and:
+                return total, pos
+            return total, pos
+        if had_and and rem[0] >= 100:
+            return total, pos
+        cur_val, pos = rem
+        if pos < len(tokens) and tokens[pos] in _SCALE_WORDS:
+            continue
+        return total + cur_val, pos
+    return total + cur_val, pos
+
+
+def _parse_spoken_year(tokens: list[str], idx: int) -> tuple[int, int] | None:
+    """Parse four-digit spoken English years such as ``nineteen fourteen``.
+
+    Pre-conditions:
+        ``tokens`` contains lower-case word tokens and ``0 <= idx <= len(tokens)``.
+    Post-conditions:
+        Returns ``(year, next_idx)`` for patterns like ``nineteen fourteen``
+        (``1914``), ``nineteen oh six`` (``1906``), ``nineteen forty three``
+        (``1943``), and ``twenty twenty six`` (``2026``), without matching
+        multiplier phrases such as ``twenty thousand``.
+    """
+
+    if idx >= len(tokens):
+        return None
+    tok = tokens[idx]
+    century: int | None = None
+    if tok in _TEEN_WORDS and tok != "ten":
+        century = _TEEN_WORDS[tok]
+    elif tok == "twenty":
+        century = 20
+    if century is None or idx + 1 >= len(tokens):
+        return None
+    nxt = tokens[idx + 1]
+    if nxt in _SCALE_WORDS or nxt == "hundred":
+        return None
+    if nxt in {"oh", "o"} and idx + 2 < len(tokens) and tokens[idx + 2] in _UNIT_WORDS:
+        unit = _UNIT_WORDS[tokens[idx + 2]]
+        if 1 <= unit <= 9:
+            return century * 100 + unit, idx + 3
+        return None
+    tail = _parse_two_digit_word(tokens, idx + 1)
+    if tail is None or tail[0] < 10:
+        return None
+    tail_val, end_idx = tail
+    if end_idx < len(tokens) and (tokens[end_idx] in _SCALE_WORDS or tokens[end_idx] == "hundred"):
+        return None
+    return century * 100 + tail_val, end_idx
+
+
+def _normalize_number_tokens(tokens: list[str]) -> list[str]:
+    """Canonicalize spoken English cardinal numbers and years into digit strings.
+
+    Pre-conditions:
+        ``tokens`` is a list of lower-case alphanumeric tokens produced from free
+        text.
+    Post-conditions:
+        Returns a new token list in document order with spoken years and
+        cardinal numbers replaced by canonical base-10 digit strings, leaving
+        non-numeric words, articles (such as ``a``), and contractions untouched.
+    """
+
+    out: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        year_match = _parse_spoken_year(tokens, idx)
+        if year_match is not None:
+            year_val, idx = year_match
+            out.append(str(year_val))
+            continue
+        cardinal_match = _parse_cardinal_number(tokens, idx)
+        if cardinal_match is not None:
+            num_val, idx = cardinal_match
+            out.append(str(num_val))
+            continue
+        out.append(tokens[idx])
+        idx += 1
+    return out
+
+
 def normalize_wer_tokens(text: str) -> list[str]:
-    """Split free text into the lower-case word tokens used for WER scoring.
+    """Split free text into canonical lower-case word tokens used for WER scoring.
 
     Pre-conditions:
         ``text`` is any string; punctuation, casing and whitespace style are
         irrelevant and the input is not mutated.
     Post-conditions:
         Returns the non-empty matches of ``[a-z0-9]+(?:'[a-z0-9]+)*`` against
-        ``text.lower()`` in document order, so contractions stay intact and
-        punctuation never produces a token.
+        ``text.lower()`` in document order with spoken English cardinal numbers
+        and four-digit years canonicalized to digit tokens, keeping
+        contractions intact and producing no punctuation tokens.
     """
 
-    return _WER_TOKEN_RE.findall(text.lower())
+    return _normalize_number_tokens(_WER_TOKEN_RE.findall(text.lower()))
 
 
 def compute_wer(

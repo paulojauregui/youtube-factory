@@ -342,6 +342,7 @@ type UpdateRunStateInput struct {
 	GateVersion         int                `json:"gate_version"`
 	ScriptS3Key         string             `json:"script_s3_key,omitempty"`
 	FinalS3Key          string             `json:"final_s3_key,omitempty"`
+	FinalSizeBytes      *int64             `json:"final_size_bytes,omitempty"`
 	ThumbnailS3Key      string             `json:"thumbnail_s3_key,omitempty"`
 	ContactSheetS3Key   string             `json:"contact_sheet_s3_key,omitempty"`
 	WordTimingsS3Key    string             `json:"word_timings_s3_key,omitempty"`
@@ -371,6 +372,7 @@ func newRunFromStateInput(in UpdateRunStateInput) db.Run {
 		GateVersion:         in.GateVersion,
 		ScriptS3Key:         optionalRunString(in.ScriptS3Key),
 		FinalS3Key:          optionalRunString(in.FinalS3Key),
+		FinalSizeBytes:      in.FinalSizeBytes,
 		ThumbnailS3Key:      optionalRunString(in.ThumbnailS3Key),
 		ContactSheetS3Key:   optionalRunString(in.ContactSheetS3Key),
 		WordTimingsS3Key:    optionalRunString(in.WordTimingsS3Key),

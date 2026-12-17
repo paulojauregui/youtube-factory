@@ -374,6 +374,9 @@ func (f *fakeRunRepository) UpdateRun(_ context.Context, incoming db.Run) error 
 	if incoming.FinalS3Key != nil {
 		run.FinalS3Key = incoming.FinalS3Key
 	}
+	if incoming.FinalSizeBytes != nil {
+		run.FinalSizeBytes = incoming.FinalSizeBytes
+	}
 	if incoming.ThumbnailS3Key != nil {
 		run.ThumbnailS3Key = incoming.ThumbnailS3Key
 	}
@@ -845,6 +848,55 @@ func TestProduceShort_HappyPath_GateScriptAndFinal(t *testing.T) {
 	require.Len(t, h.CompositeCalls, 1)
 	require.Len(t, h.notifyCalls(notify.GateScript), 1)
 	require.Len(t, h.notifyCalls(notify.GateFinal), 1)
+	var sawFinalSize bool
+	for _, call := range h.UpdateStateCalls {
+		if call.State == db.RunStateAwaitingFinalReview || call.State == db.RunStatePublished {
+			if call.FinalSizeBytes != nil && *call.FinalSizeBytes == 1024 {
+				sawFinalSize = true
+			}
+		}
+	}
+	require.True(t, sawFinalSize, "expected FinalSizeBytes to be persisted after compositing")
+}
+
+// TestProduceShort_PreferredVideoModelTier5B_SkipsA14BWithoutDegradation
+// verifies that starting at VideoModelTier5B skips A14B completely, executes 5B
+// at attempt 1 without recording a degraded warning, and persists clean
+// wan2.2-ti2v-5b provenance.
+//
+// Pre-conditions: PreferredVideoModelTier is VideoModelTier5B on a normal run.
+// Post-conditions: zero A14B render calls occur, all five scenes use 5B with
+// Attempt == 1, out.DegradedReason is empty, and RenderProvenance is 5B.
+func TestProduceShort_PreferredVideoModelTier5B_SkipsA14BWithoutDegradation(t *testing.T) {
+	t.Parallel()
+
+	h := newTestHarness(t)
+	registerDefaultHappyMocks(h)
+
+	h.Env.RegisterDelayedCallback(func() {
+		h.Env.SignalWorkflow(SignalReadyForVideoWindow, ReadyForVideoWindowSignalPayload{
+			BatchWorkflowID: "batch-1", DispatchedAt: h.Env.Now(),
+		})
+	}, 1*time.Minute)
+
+	in := newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive)
+	in.PreferredVideoModelTier = VideoModelTier5B
+
+	h.Env.ExecuteWorkflow(ProduceShortWorkflow, in)
+
+	require.True(t, h.Env.IsWorkflowCompleted())
+	require.NoError(t, h.Env.GetWorkflowError())
+
+	var out ProduceShortOutput
+	require.NoError(t, h.Env.GetWorkflowResult(&out))
+	require.Equal(t, db.RunStatePublished, out.FinalState)
+	require.Equal(t, "", out.DegradedReason)
+	require.Equal(t, string(VideoModelTier5B), out.RenderProvenance)
+	require.Len(t, h.RenderCalls, 5)
+	for _, call := range h.RenderCalls {
+		require.Equal(t, VideoModelTier5B, call.ModelTier)
+		require.Equal(t, 1, call.Attempt)
+	}
 }
 
 // TestProduceShort_AutoRenderSkipsBothGates asserts the fully automated policy

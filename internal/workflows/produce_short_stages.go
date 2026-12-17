@@ -290,10 +290,13 @@ func (r *shortRunner) awaitVideoWindow(ctx workflow.Context) (bool, error) {
 	return rejected, rejErr
 }
 
-// renderSceneWithOOMFallback renders one scene clip, downgrading the model tier once
-// after a GPU out of memory failure and finally to stock b-roll.
+// renderSceneWithOOMFallback renders one scene clip starting at
+// r.in.PreferredVideoModelTier (defaulting to VideoModelTierA14B), downgrading
+// cleanly through lower tiers after GPU OOM or stage unavailability and
+// finally to stock b-roll.
 //
-// Pre-conditions: sceneNum exists in r.scenes and carries a keyframe key.
+// Pre-conditions: sceneNum exists in r.scenes and carries a keyframe key unless
+// PreferredVideoModelTier is VideoModelTierStock.
 // Post-conditions: the scene stores the rendered clip key, version, source tier and
 // hash; an unrecoverable tier chain returns an error unless a stock key exists.
 func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum int, forceRegen bool, promptOverride string) error {
@@ -303,6 +306,14 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 	}
 	sc, _ := r.sceneSpec(sceneNum)
 
+	startTier := r.in.PreferredVideoModelTier
+	if startTier == "" {
+		startTier = VideoModelTierA14B
+	}
+	if !startTier.Valid() {
+		return temporal.NewNonRetryableApplicationError(fmt.Sprintf("invalid preferred video model tier %q", startTier), ErrTypeInvalidInput, ErrInvalidInput)
+	}
+
 	prompt := strings.TrimSpace(promptOverride)
 	if prompt == "" {
 		prompt = sc.VisualPrompt
@@ -310,6 +321,22 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 	clipVer := st.ClipVersion
 	if clipVer <= 0 {
 		clipVer = 1
+	}
+
+	applyStock := func() {
+		st.ClipVersion = clipVer
+		st.ClipS3Key = st.StockCandidateKeys[0]
+		st.SourceTier = VideoModelTierStock
+		st.SHA256 = ""
+		r.scenes[sceneNum] = st
+	}
+
+	if startTier == VideoModelTierStock {
+		if len(st.StockCandidateKeys) == 0 {
+			return temporal.NewNonRetryableApplicationError(fmt.Sprintf("scene %d has no stock candidate for stock_fallback", sceneNum), ErrTypeStageDataErr, ErrInvalidInput)
+		}
+		applyStock()
+		return nil
 	}
 
 	tryTier := func(tier VideoModelTier, attempt int) (RenderSceneVideoOutput, error) {
@@ -322,39 +349,39 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 		return out, err
 	}
 
-	out, err := tryTier(VideoModelTierA14B, 1)
-	if err == nil {
+	applyRender := func(out RenderSceneVideoOutput, fallbackTier VideoModelTier) {
 		tier := out.ModelTier
 		if tier == "" {
-			tier = VideoModelTierA14B
+			tier = fallbackTier
 		}
 		st.ClipVersion = clipVer
 		st.ClipS3Key = out.ClipS3Key
 		st.SourceTier = tier
 		st.SHA256 = out.SHA256
 		r.scenes[sceneNum] = st
-		return nil
-	}
-	switch {
-	case isAppErrType(err, ErrTypeGPUOOM):
-		r.appendDegraded(fmt.Sprintf("scene %d a14b oom -> downgraded to 5b", sceneNum))
-	case isAppErrType(err, ErrTypeStageUnavailable):
-		r.appendDegraded(fmt.Sprintf("scene %d a14b unavailable -> downgraded to 5b", sceneNum))
-	default:
-		return err
 	}
 
-	out, err = tryTier(VideoModelTier5B, 2)
-	if err == nil {
-		tier := out.ModelTier
-		if tier == "" {
-			tier = VideoModelTier5B
+	attempt := 1
+	if startTier == VideoModelTierA14B {
+		out, err := tryTier(VideoModelTierA14B, attempt)
+		if err == nil {
+			applyRender(out, VideoModelTierA14B)
+			return nil
 		}
-		st.ClipVersion = clipVer
-		st.ClipS3Key = out.ClipS3Key
-		st.SourceTier = tier
-		st.SHA256 = out.SHA256
-		r.scenes[sceneNum] = st
+		switch {
+		case isAppErrType(err, ErrTypeGPUOOM):
+			r.appendDegraded(fmt.Sprintf("scene %d a14b oom -> downgraded to 5b", sceneNum))
+		case isAppErrType(err, ErrTypeStageUnavailable):
+			r.appendDegraded(fmt.Sprintf("scene %d a14b unavailable -> downgraded to 5b", sceneNum))
+		default:
+			return err
+		}
+		attempt++
+	}
+
+	out, err := tryTier(VideoModelTier5B, attempt)
+	if err == nil {
+		applyRender(out, VideoModelTier5B)
 		return nil
 	}
 	if !isAppErrType(err, ErrTypeGPUOOM) {
@@ -364,11 +391,7 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 	if len(st.StockCandidateKeys) == 0 {
 		return err
 	}
-	st.ClipVersion = clipVer
-	st.ClipS3Key = st.StockCandidateKeys[0]
-	st.SourceTier = VideoModelTierStock
-	st.SHA256 = ""
-	r.scenes[sceneNum] = st
+	applyStock()
 	return nil
 }
 
@@ -428,6 +451,9 @@ func (r *shortRunner) runComposite(ctx workflow.Context) error {
 		return err
 	}
 	r.finalKey = compOut.FinalS3Key
+	if compOut.FinalSizeBytes > 0 {
+		r.finalSizeBytes = compOut.FinalSizeBytes
+	}
 	if compOut.ContactSheetS3Key != "" {
 		r.contactSheetKey = compOut.ContactSheetS3Key
 	}

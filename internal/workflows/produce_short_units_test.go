@@ -558,6 +558,7 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		wfID := "short-history-20261215-abcdef123456"
 		exp := time.Date(2026, 12, 16, 17, 0, 0, 0, time.UTC)
 		topicID := int64(391)
+		finalSize := int64(41604548)
 
 		require.NoError(t, cpuActs.UpdateRunStateActivity(ctx, UpdateRunStateInput{
 			WorkflowID:      wfID,
@@ -575,6 +576,7 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 			State:               db.RunStateAwaitingScriptGate,
 			GateVersion:         1,
 			ScriptS3Key:         "runs/" + wfID + "/script_v1.json",
+			FinalSizeBytes:      &finalSize,
 			ThumbnailS3Key:      "runs/" + wfID + "/thumbnail_v1.png",
 			WordTimingsS3Key:    "runs/" + wfID + "/word_timings.json",
 			ActiveSceneVersions: activeJSON,
@@ -593,6 +595,8 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		require.Equal(t, "runs/"+wfID+"/thumbnail_v1.png", *stored.ThumbnailS3Key)
 		require.NotNil(t, stored.WordTimingsS3Key)
 		require.Equal(t, "runs/"+wfID+"/word_timings.json", *stored.WordTimingsS3Key)
+		require.NotNil(t, stored.FinalSizeBytes)
+		require.Equal(t, finalSize, *stored.FinalSizeBytes)
 		require.JSONEq(t, string(activeJSON), string(stored.ActiveSceneVersions))
 		require.NotNil(t, stored.ExpiresAt)
 	})
