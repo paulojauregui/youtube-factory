@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/db"
 	"github.com/paulojauregui/youtube-factory/internal/gpuexec"
+	"github.com/paulojauregui/youtube-factory/internal/metrics"
 	"github.com/paulojauregui/youtube-factory/internal/s3store"
 	"github.com/paulojauregui/youtube-factory/internal/script"
 	"github.com/paulojauregui/youtube-factory/internal/web"
@@ -19,20 +22,37 @@ import (
 	"go.temporal.io/sdk/client"
 )
 
+// temporalTaskQueueTypeActivity is the Temporal protobuf enum value
+// TASK_QUEUE_TYPE_ACTIVITY (2), retained as an untyped constant so
+// cmd/dashboard queries activity pollers via DescribeTaskQueue without adding
+// a direct go.mod dependency on go.temporal.io/api.
+const temporalTaskQueueTypeActivity = 2
+
+// jsonFetcher abstracts the S3 JSON read surface used by dashboardBackend so
+// WER report parsing and deduplication can be verified deterministically in
+// unit tests without a live object store.
+type jsonFetcher interface {
+	GetJSON(ctx context.Context, key string, dst any) (s3store.ObjectMeta, error)
+}
+
 // dashboardBackend adapts persistence, storage, Temporal and YouTube clients to
 // the web package handler interfaces.
 //
 // Pre-conditions: constructed via newDashboardBackend with a non-nil Store,
-// Temporal client and config; s3 and uploader may be nil.
+// Temporal client and config; s3, uploader, and metricsReg may be nil.
 // Post-conditions: satisfies every web.*Provider/Store/Controller interface
 // asserted below and is safe for concurrent use by the HTTP server.
 type dashboardBackend struct {
 	*db.Store
-	s3         *s3store.Client
+	s3         jsonFetcher
 	tc         client.Client
 	cfg        *config.Config
 	uploader   *youtube.Uploader
 	httpClient *http.Client
+	metrics    *metrics.Registry
+
+	werMu       sync.Mutex
+	observedWER map[string]struct{}
 }
 
 // Interface assertions for every web handler contract this type fulfils.
@@ -52,19 +72,98 @@ var (
 // newDashboardBackend builds a dashboard backend over the given collaborators.
 //
 // Pre-conditions: store, tc and cfg are non-nil; s3 may be nil, in which case
-// script payloads are skipped; uploader may be nil, in which case OAuth
-// verification reports not configured.
+// script and WER payloads are skipped; uploader may be nil, in which case OAuth
+// verification reports not configured; metricsReg may be nil to disable WER
+// histogram observations.
 // Post-conditions: returns a ready-to-use backend with its own 5s-timeout HTTP
-// client and performs no network calls.
-func newDashboardBackend(store *db.Store, s3 *s3store.Client, tc client.Client, cfg *config.Config, uploader *youtube.Uploader) *dashboardBackend {
-	return &dashboardBackend{
-		Store:      store,
-		s3:         s3,
-		tc:         tc,
-		cfg:        cfg,
-		uploader:   uploader,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
+// client, initialized WER deduplication set, and performs no network calls.
+func newDashboardBackend(store *db.Store, s3 *s3store.Client, tc client.Client, cfg *config.Config, uploader *youtube.Uploader, metricsReg *metrics.Registry) *dashboardBackend {
+	var fetcher jsonFetcher
+	if s3 != nil {
+		fetcher = s3
 	}
+	return &dashboardBackend{
+		Store:       store,
+		s3:          fetcher,
+		tc:          tc,
+		cfg:         cfg,
+		uploader:    uploader,
+		httpClient:  &http.Client{Timeout: 5 * time.Second},
+		metrics:     metricsReg,
+		observedWER: make(map[string]struct{}),
+	}
+}
+
+// IsGPUWorkerUp reports whether at least one activity poller is registered on
+// the configured Temporal GPU task queue.
+//
+// Pre-conditions: ctx is non-nil.
+// Post-conditions: returns (true, nil) when DescribeTaskQueue reports at least
+// one active activity poller on cfg.Temporal.GPUQueue (or workflows.TaskQueueGPU
+// when blank), (false, nil) when no pollers are active, or (false, err) when
+// Temporal is unconfigured or returns an error.
+func (b *dashboardBackend) IsGPUWorkerUp(ctx context.Context) (bool, error) {
+	if b == nil || b.tc == nil {
+		return false, errors.New("dashboard: temporal client unavailable")
+	}
+	queue := workflows.TaskQueueGPU
+	if b.cfg != nil && strings.TrimSpace(b.cfg.Temporal.GPUQueue) != "" {
+		queue = strings.TrimSpace(b.cfg.Temporal.GPUQueue)
+	}
+	resp, err := b.tc.DescribeTaskQueue(ctx, queue, temporalTaskQueueTypeActivity)
+	if err != nil {
+		return false, fmt.Errorf("describe gpu task queue %q: %w", queue, err)
+	}
+	return resp != nil && len(resp.GetPollers()) > 0, nil
+}
+
+// observeWEROnce records a workflow's forced-aligner WER ratio into the
+// metrics registry at most once per workflow ID so repeated detail-page loads
+// never double-count observations.
+//
+// Pre-conditions: wfID is non-empty and wer is a finite ratio >= 0.
+// Post-conditions: calls b.metrics.ObserveAlignerWER(wer) at most once for any
+// given wfID under b.werMu; invalid values, nil registries, or duplicate wfIDs
+// are no-ops.
+func (b *dashboardBackend) observeWEROnce(wfID string, wer float64) {
+	if b == nil || b.metrics == nil || wfID == "" || math.IsNaN(wer) || math.IsInf(wer, 0) || wer < 0 {
+		return
+	}
+	b.werMu.Lock()
+	if b.observedWER == nil {
+		b.observedWER = make(map[string]struct{})
+	}
+	if _, seen := b.observedWER[wfID]; seen {
+		b.werMu.Unlock()
+		return
+	}
+	b.observedWER[wfID] = struct{}{}
+	b.werMu.Unlock()
+
+	b.metrics.ObserveAlignerWER(wer)
+}
+
+// loadWERPercent fetches runs/<wfID>/ml/aligner/wer_report_v1.json from S3,
+// records its WER ratio once in the metrics registry, and returns the
+// percentage representation for the detail view.
+//
+// Pre-conditions: ctx is non-nil; wfID is the workflow identifier.
+// Post-conditions: returns nil when s3 is nil, wfID is empty, or the report is
+// absent/unreadable; otherwise returns a pointer to wer*100 and invokes
+// observeWEROnce(wfID, wer).
+func (b *dashboardBackend) loadWERPercent(ctx context.Context, wfID string) *float64 {
+	if b == nil || b.s3 == nil || wfID == "" {
+		return nil
+	}
+	var rep struct {
+		WER float64 `json:"wer"`
+	}
+	if _, err := b.s3.GetJSON(ctx, fmt.Sprintf("runs/%s/ml/aligner/wer_report_v1.json", wfID), &rep); err != nil {
+		return nil
+	}
+	b.observeWEROnce(wfID, rep.WER)
+	pct := rep.WER * 100.0
+	return &pct
 }
 
 // IsAuthenticated reports whether an inbound request may access the dashboard.
@@ -217,15 +316,7 @@ func (b *dashboardBackend) LoadDetailSnapshot(ctx context.Context, wfID string) 
 			snap.TopicTitle = sc.Title
 		}
 	}
-	if b.s3 != nil && wfID != "" {
-		var rep struct {
-			WER float64 `json:"wer"`
-		}
-		if _, err := b.s3.GetJSON(ctx, fmt.Sprintf("runs/%s/ml/aligner/wer_report_v1.json", wfID), &rep); err == nil {
-			pct := rep.WER * 100.0
-			snap.WERPercent = &pct
-		}
-	}
+	snap.WERPercent = b.loadWERPercent(ctx, wfID)
 
 	return snap, nil
 }

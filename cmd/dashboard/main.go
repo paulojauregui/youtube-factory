@@ -89,6 +89,10 @@ type DashboardDeps struct {
 	// Metrics exposes Prometheus/OpenMetrics instrumentation on MetricsRoute.
 	// Optional: when nil, NewRouter creates an isolated default Registry.
 	Metrics *metrics.Registry
+	// MetricsHandler optionally overrides the HTTP handler mounted on
+	// MetricsRoute (for example, a live-refreshing MetricsCollector.Handler()).
+	// Optional: when nil, NewRouter serves Metrics.Handler().
+	MetricsHandler http.Handler
 }
 
 // NewRouter builds the multiplexing handler exposing every dashboard route.
@@ -129,11 +133,15 @@ func NewRouter(deps DashboardDeps) (http.Handler, error) {
 	deps.Analytics.RegisterRoutes(mux)
 	mux.Handle(TelegramWebhookRoute, web.SecurityHeadersMiddleware(deps.Webhook))
 
-	metricsRegistry := deps.Metrics
-	if metricsRegistry == nil {
-		metricsRegistry = metrics.NewRegistry()
+	metricsHandler := deps.MetricsHandler
+	if metricsHandler == nil {
+		metricsRegistry := deps.Metrics
+		if metricsRegistry == nil {
+			metricsRegistry = metrics.NewRegistry()
+		}
+		metricsHandler = metricsRegistry.Handler()
 	}
-	mux.Handle(MetricsRoute, metricsRegistry.Handler())
+	mux.Handle(MetricsRoute, metricsHandler)
 
 	return web.SecurityHeadersMiddleware(mux), nil
 }
@@ -272,7 +280,17 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		}
 	}
 
-	backend := newDashboardBackend(store, s3Client, tc, cfg, uploader)
+	metricsReg := metrics.NewRegistry()
+	backend := newDashboardBackend(store, s3Client, tc, cfg, uploader, metricsReg)
+	metricsCollector, err := NewMetricsCollector(MetricsCollectorConfig{
+		Registry: metricsReg,
+		Runs:     backend,
+		GPU:      backend,
+		Logger:   logger,
+	})
+	if err != nil {
+		return fmt.Errorf("dashboard: create metrics collector: %w", err)
+	}
 
 	signer, err := web.NewMediaTokenSigner(resolveMediaSigningSecret(cfg), web.DefaultMediaTokenTTL, nil)
 	if err != nil {
@@ -332,15 +350,16 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	router, err := NewRouter(DashboardDeps{
-		Probe:     probeH,
-		Queue:     queueH,
-		Detail:    detailH,
-		Signals:   signalH,
-		Channels:  channelsH,
-		HealthSSE: healthSSEH,
-		Analytics: analyticsH,
-		Webhook:   webhookH,
-		Metrics:   metrics.NewRegistry(),
+		Probe:          probeH,
+		Queue:          queueH,
+		Detail:         detailH,
+		Signals:        signalH,
+		Channels:       channelsH,
+		HealthSSE:      healthSSEH,
+		Analytics:      analyticsH,
+		Webhook:        webhookH,
+		Metrics:        metricsReg,
+		MetricsHandler: metricsCollector.Handler(),
 	})
 	if err != nil {
 		return err
