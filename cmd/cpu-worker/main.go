@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/worker"
 
 	"github.com/paulojauregui/youtube-factory/internal/broll"
@@ -23,6 +24,7 @@ import (
 	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/db"
 	"github.com/paulojauregui/youtube-factory/internal/discovery"
+	"github.com/paulojauregui/youtube-factory/internal/metrics"
 	"github.com/paulojauregui/youtube-factory/internal/notify"
 	"github.com/paulojauregui/youtube-factory/internal/s3store"
 	"github.com/paulojauregui/youtube-factory/internal/script"
@@ -56,6 +58,8 @@ const (
 // Post-conditions: all are strictly positive durations with
 // defaultReadHeaderTime <= defaultReadTime <= defaultIdleTime.
 const (
+	// MetricsRoute is the path on which Prometheus metrics are exposed.
+	MetricsRoute = "/metrics"
 	// defaultReadHeaderTime bounds the time spent reading request headers.
 	defaultReadHeaderTime = 10 * time.Second
 	// defaultReadTime bounds the time spent reading a full request body.
@@ -177,12 +181,16 @@ func RegisterCPUWorker(w WorkerRegistrar, deps CPUWorkerDeps) error {
 	return nil
 }
 
-// NewHealthServer builds the health probe HTTP server bound to addr.
+// NewHealthServer builds the health probe and Prometheus metrics HTTP server
+// bound to addr.
 //
-// Pre-conditions: addr is a host:port string; probe is non-nil.
-// Post-conditions: returns a configured *http.Server using the default read,
-// header and idle timeouts, or ErrCPUWorkerInvalidConfig on bad input.
-func NewHealthServer(addr string, probe *web.ProbeHandler) (*http.Server, error) {
+// Pre-conditions: addr is a host:port string; probe is non-nil; reg is an
+// optional *metrics.Registry (when omitted or nil, an isolated default
+// Registry is mounted on MetricsRoute).
+// Post-conditions: returns a configured *http.Server serving /healthz, /ready,
+// and MetricsRoute using the default read, header and idle timeouts, or
+// ErrCPUWorkerInvalidConfig on bad input.
+func NewHealthServer(addr string, probe *web.ProbeHandler, reg ...*metrics.Registry) (*http.Server, error) {
 	if strings.TrimSpace(addr) == "" {
 		return nil, fmt.Errorf("%w: health addr is blank", ErrCPUWorkerInvalidConfig)
 	}
@@ -190,8 +198,17 @@ func NewHealthServer(addr string, probe *web.ProbeHandler) (*http.Server, error)
 		return nil, fmt.Errorf("%w: probe handler is nil", ErrCPUWorkerInvalidConfig)
 	}
 
+	var metricsReg *metrics.Registry
+	if len(reg) > 0 {
+		metricsReg = reg[0]
+	}
+	if metricsReg == nil {
+		metricsReg = metrics.NewRegistry()
+	}
+
 	mux := http.NewServeMux()
 	probe.RegisterRoutes(mux)
+	mux.Handle(MetricsRoute, metricsReg.Handler())
 
 	return &http.Server{
 		Addr:              addr,
@@ -413,7 +430,15 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("cpu-worker: init probe handler: %w", err)
 	}
 
-	w := worker.New(tc, cfg.Temporal.CPUQueue, worker.Options{})
+	metricsReg := metrics.NewRegistry()
+	metricsInterceptor, err := NewMetricsWorkerInterceptor(metricsReg)
+	if err != nil {
+		return fmt.Errorf("cpu-worker: init metrics interceptor: %w", err)
+	}
+
+	w := worker.New(tc, cfg.Temporal.CPUQueue, worker.Options{
+		Interceptors: []interceptor.WorkerInterceptor{metricsInterceptor},
+	})
 	deps := CPUWorkerDeps{
 		CPUActivities: cpuActs, BatchCPUActivities: batchActs,
 		DispatcherActivities: dispActs, Probe: probeH,
@@ -423,7 +448,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	addr := fmt.Sprintf(":%d", cfg.Dashboard.HealthPort)
-	healthSrv, err := NewHealthServer(addr, probeH)
+	healthSrv, err := NewHealthServer(addr, probeH, metricsReg)
 	if err != nil {
 		return fmt.Errorf("cpu-worker: build health server: %w", err)
 	}
