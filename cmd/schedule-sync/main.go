@@ -176,7 +176,11 @@ func syncAll(ctx context.Context, cfg *config.Config, store channelSyncStore, sc
 
 	defs := make([]workflows.ScheduleDefinition, 0, len(coreDefs)+len(syncedChannels))
 	defs = append(defs, coreDefs...)
-	defs = append(defs, workflows.BuildChannelScheduleDefinitions(syncedChannels, cfg.Temporal.CPUQueue)...)
+	defs = append(defs, workflows.BuildChannelScheduleDefinitionsWithTier(
+		syncedChannels,
+		cfg.Temporal.CPUQueue,
+		workflows.VideoModelTier(cfg.GPUWindow.DefaultVideoModelTier),
+	)...)
 
 	for _, def := range defs {
 		created, recErr := reconcileSchedule(ctx, sc, def)
@@ -204,7 +208,7 @@ func syncAll(ctx context.Context, cfg *config.Config, store channelSyncStore, sc
 func buildScheduleOptions(def workflows.ScheduleDefinition) client.ScheduleOptions {
 	spec := client.ScheduleSpec{TimeZoneName: def.Timezone}
 	if def.Interval > 0 {
-		spec.Intervals = []client.ScheduleIntervalSpec{{Every: def.Interval}}
+		spec.Intervals = []client.ScheduleIntervalSpec{{Every: def.Interval, Offset: def.Offset}}
 	} else {
 		spec.Calendars = []client.ScheduleCalendarSpec{{
 			Hour:   []client.ScheduleRange{{Start: def.Hour}},

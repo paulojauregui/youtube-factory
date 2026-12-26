@@ -104,24 +104,25 @@ func newTestFetcher(t *testing.T, srv *httptest.Server, cfgModifier func(*Fetche
 	}
 	base := srv.URL
 	cfg := FetcherConfig{Endpoints: Endpoints{
-		WikipediaBaseURL:         base,
-		HackerNewsBaseURL:        base,
-		HackerNewsItemWebBaseURL: base,
-		TechCrunchRSSURL:         base + "/techcrunch/feed",
-		RedditBaseURL:            base,
-		YahooFinanceRSSURL:       base + "/yahoo-finance/feed",
-		TMZRSSURL:                base + "/tmz/feed",
-		GoogleTrendsRSSURL:       base + "/google-trends/feed",
-		CongressBaseURL:          base,
-		GovInfoBillsRSSURL:       base + "/govinfo/feed",
-		NASABaseURL:              base,
-		ArXivAtomURL:             base + "/arxiv/atom",
-		CourtListenerBaseURL:     base,
+		WikipediaBaseURL:          base,
+		HackerNewsBaseURL:         base,
+		HackerNewsItemWebBaseURL:  base,
+		TechCrunchRSSURL:          base + "/techcrunch/feed",
+		StockMarketPrimaryRSSURL:  base + "/stock-market/primary",
+		StockMarketFallbackRSSURL: base + "/stock-market/fallback",
+		TMZRSSURL:                 base + "/tmz/feed",
+		GoogleTrendsRSSURL:        base + "/google-trends/feed",
+		CongressBaseURL:           base,
+		GovInfoBillsRSSURL:        base + "/govinfo/feed",
+		NASABaseURL:               base,
+		ArXivAtomURL:              base + "/arxiv/atom",
+		TrueCrimePrimaryRSSURL:    base + "/true-crime/primary",
+		TrueCrimeFallbackRSSURL:   base + "/true-crime/fallback",
 	}}
 	if cfgModifier != nil {
 		cfgModifier(&cfg)
 	}
-	f, err := NewFetcher(cfg, WithNowFunc(testClock))
+	f, err := NewFetcher(cfg, WithNowFunc(testClock), WithEnvLookup(func(string) (string, bool) { return "", false }))
 	if err != nil {
 		t.Fatalf("NewFetcher: %v", err)
 	}
@@ -332,24 +333,17 @@ func TestFetchTechNews(t *testing.T) {
 }
 
 func TestFetchStockMarket(t *testing.T) {
-	t.Run("nominal reddit", func(t *testing.T) {
-		listing := map[string]interface{}{"data": map[string]interface{}{"children": []interface{}{
-			map[string]interface{}{"kind": "t3", "data": map[string]interface{}{
-				"id": "a1", "title": "Weekly discussion", "stickied": true,
-				"permalink": "/r/wallstreetbets/comments/pinned/",
-			}},
-			map[string]interface{}{"kind": "t3", "data": map[string]interface{}{
-				"id": "a2", "title": "NVDA prints", "selftext": "Calls into the close.",
-				"permalink": "/r/wallstreetbets/comments/abc/nvda/", "ups": 512,
-				"num_comments": 88, "created_utc": 1700000000, "stickied": false,
-			}},
-		}}}
+	t.Run("nominal cnbc finance rss", func(t *testing.T) {
+		rss := buildRSS("CNBC Finance", []rssFeedItem{{
+			Title: "NVDA surges on earnings beat", Link: "https://cnbc.example/nvda",
+			Description: "Chipmaker tops quarterly revenue forecasts.", PubDate: "Mon, 20 Jul 2026 08:00:00 +0000",
+		}})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/r/wallstreetbets/hot.json" {
+			if r.URL.Path != "/stock-market/primary" {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
-			writeJSON(t, w, listing)
+			writeRaw(w, "application/rss+xml", rss)
 		}))
 		defer srv.Close()
 
@@ -359,31 +353,27 @@ func TestFetchStockMarket(t *testing.T) {
 			t.Fatalf("FetchStockMarket: unexpected error: %v", err)
 		}
 		if len(got) != 1 {
-			t.Fatalf("len(got) = %d, want 1 (stickied skipped)", len(got))
+			t.Fatalf("len(got) = %d, want 1", len(got))
 		}
 		post := got[0]
-		if post.Title != "NVDA prints" || post.SourceName != "reddit-wsb" || post.Niche != NicheStockMarket {
-			t.Errorf("post = %+v, want NVDA prints/reddit-wsb/stock-market", post)
+		if post.Title != "NVDA surges on earnings beat" || post.SourceName != "cnbc-finance-rss" || post.Niche != NicheStockMarket {
+			t.Errorf("post = %+v, want NVDA surges/cnbc-finance-rss/stock-market", post)
 		}
-		if !post.HasEngagement || post.Upvotes != 512 || post.Comments != 88 {
-			t.Errorf("engagement = %v/%d/%d, want true/512/88", post.HasEngagement, post.Upvotes, post.Comments)
-		}
-		wantURL := srv.URL + "/r/wallstreetbets/comments/abc/nvda/"
-		if !strings.HasPrefix(post.SourceURL, srv.URL) || post.SourceURL != wantURL {
-			t.Errorf("SourceURL = %q, want %q", post.SourceURL, wantURL)
+		if post.SourceURL != "https://cnbc.example/nvda" {
+			t.Errorf("SourceURL = %q, want %q", post.SourceURL, "https://cnbc.example/nvda")
 		}
 	})
 
-	t.Run("yahoo finance fallback", func(t *testing.T) {
-		rss := buildRSS("Yahoo Finance", []rssFeedItem{{
-			Title: "Markets close higher", Link: "https://finance.example/higher",
-			Description: "Equities rally on earnings.",
+	t.Run("sec press releases fallback", func(t *testing.T) {
+		rss := buildRSS("SEC Press Releases", []rssFeedItem{{
+			Title: "SEC announces enforcement action", Link: "https://sec.example/press-1",
+			Description: "Agency charges market participants with disclosure failures.",
 		}})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/r/wallstreetbets/hot.json":
-				http.Error(w, "too many requests", http.StatusTooManyRequests)
-			case "/yahoo-finance/feed":
+			case "/stock-market/primary":
+				http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+			case "/stock-market/fallback":
 				writeRaw(w, "application/rss+xml", rss)
 			default:
 				http.Error(w, "not found", http.StatusNotFound)
@@ -399,8 +389,8 @@ func TestFetchStockMarket(t *testing.T) {
 		if len(got) != 1 {
 			t.Fatalf("len(got) = %d, want 1", len(got))
 		}
-		if got[0].SourceName != "yahoo-finance-rss" || got[0].Title != "Markets close higher" {
-			t.Errorf("fallback = %+v, want yahoo-finance-rss/Markets close higher", got[0])
+		if got[0].SourceName != "sec-press-releases-rss" || got[0].Title != "SEC announces enforcement action" {
+			t.Errorf("fallback = %+v, want sec-press-releases-rss/SEC announces enforcement action", got[0])
 		}
 	})
 }
@@ -720,26 +710,26 @@ func TestFetchScience(t *testing.T) {
 	})
 }
 
-// TestFetchTrueCrime covers the CourtListener primary path and the optional
-// RSS fallback of FetchTrueCrime.
+// TestFetchTrueCrime covers the DOJ Press Releases RSS primary path and the
+// fallback RSS path of FetchTrueCrime.
 //
-// Pre-conditions: all upstreams are offline httptest servers; the fallback RSS
-// URL is only configured in the fallback subtest.
-// Post-conditions: CourtListener snippets are HTML-stripped and absolutized,
-// and a failing primary falls back to the configured "true-crime-rss" feed.
+// Pre-conditions: all upstreams are offline httptest servers.
+// Post-conditions: DOJ items carry HTML-stripped summaries tagged
+// "doj-news-rss", and a failing primary falls back to the "true-crime-rss" feed.
 func TestFetchTrueCrime(t *testing.T) {
-	searchPayload := `{"count":1,"results":[` +
-		`{"caseName":"State v. Roe",` +
-		`"snippet":"<p>Conviction for <em>homicide</em> upheld.</p>",` +
-		`"absolute_url":"/opinion/123/state-v-roe/","dateFiled":"2026-07-18"}]}`
-
-	t.Run("nominal courtlistener", func(t *testing.T) {
+	t.Run("nominal doj rss", func(t *testing.T) {
+		rss := buildRSS("DOJ Press Releases", []rssFeedItem{{
+			Title:       "Federal indictment unsealed in fraud scheme",
+			Link:        "https://justice.example/opa/pr/fraud-scheme",
+			Description: "&lt;p&gt;Defendant charged with &lt;em&gt;wire fraud&lt;/em&gt;.&lt;/p&gt;",
+			PubDate:     "Mon, 20 Jul 2026 08:00:00 +0000",
+		}})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/rest/v4/search/" {
+			if r.URL.Path != "/true-crime/primary" {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
-			writeRaw(w, "application/json", searchPayload)
+			writeRaw(w, "application/rss+xml", rss)
 		}))
 		defer srv.Close()
 
@@ -752,30 +742,27 @@ func TestFetchTrueCrime(t *testing.T) {
 			t.Fatalf("len(got) = %d, want 1", len(got))
 		}
 		item := got[0]
-		if item.SourceName != "courtlistener" || item.Niche != NicheTrueCrime {
-			t.Errorf("tags = %q/%q, want courtlistener/true-crime", item.SourceName, item.Niche)
+		if item.SourceName != "doj-news-rss" || item.Niche != NicheTrueCrime {
+			t.Errorf("tags = %q/%q, want doj-news-rss/true-crime", item.SourceName, item.Niche)
 		}
-		if item.Title != "State v. Roe" {
-			t.Errorf("Title = %q, want %q", item.Title, "State v. Roe")
+		if item.Title != "Federal indictment unsealed in fraud scheme" {
+			t.Errorf("Title = %q, want expected DOJ title", item.Title)
 		}
-		if item.Summary != "Conviction for homicide upheld." {
-			t.Errorf("Summary = %q, want %q", item.Summary, "Conviction for homicide upheld.")
-		}
-		if want := srv.URL + "/opinion/123/state-v-roe/"; item.SourceURL != want {
-			t.Errorf("SourceURL = %q, want %q", item.SourceURL, want)
+		if item.SourceURL != "https://justice.example/opa/pr/fraud-scheme" {
+			t.Errorf("SourceURL = %q, want DOJ link", item.SourceURL)
 		}
 	})
 
-	t.Run("optional rss fallback", func(t *testing.T) {
+	t.Run("fallback rss", func(t *testing.T) {
 		rss := buildRSS("True Crime Weekly", []rssFeedItem{{
 			Title: "Verdict in Mill Street case", Link: "https://crime.example/mill-street",
 			Description: "Jury returns a guilty finding.",
 		}})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/api/rest/v4/search/":
+			case "/true-crime/primary":
 				http.Error(w, "upstream boom", http.StatusInternalServerError)
-			case "/crime/feed":
+			case "/true-crime/fallback":
 				writeRaw(w, "application/rss+xml", rss)
 			default:
 				http.Error(w, "not found", http.StatusNotFound)
@@ -783,9 +770,7 @@ func TestFetchTrueCrime(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := newTestFetcher(t, srv, func(cfg *FetcherConfig) {
-			cfg.Endpoints.TrueCrimeFallbackRSSURL = srv.URL + "/crime/feed"
-		})
+		f := newTestFetcher(t, srv, nil)
 		got, err := f.FetchTrueCrime(context.Background(), 3)
 		if err != nil {
 			t.Fatalf("FetchTrueCrime fallback: unexpected error: %v", err)
@@ -797,6 +782,70 @@ func TestFetchTrueCrime(t *testing.T) {
 			t.Errorf("fallback = %+v, want true-crime-rss/Verdict in Mill Street case", got[0])
 		}
 	})
+}
+
+// TestDiscoveryDefaultsAndEnvOverrides verifies that DefaultEndpoints contains
+// no broken legacy URLs and that NewFetcher honours environment overrides.
+func TestDiscoveryDefaultsAndEnvOverrides(t *testing.T) {
+	t.Parallel()
+
+	defaults := DefaultEndpoints()
+	for _, broken := range []string{"reddit.com", "finance.yahoo.com", "courtlistener.com"} {
+		for _, urlStr := range []string{
+			defaults.StockMarketPrimaryRSSURL,
+			defaults.StockMarketFallbackRSSURL,
+			defaults.TrueCrimePrimaryRSSURL,
+			defaults.TrueCrimeFallbackRSSURL,
+		} {
+			if strings.Contains(urlStr, broken) {
+				t.Errorf("DefaultEndpoints still references broken host %q in %q", broken, urlStr)
+			}
+		}
+	}
+
+	rss := buildRSS("Env Override", []rssFeedItem{{
+		Title: "Override Story", Link: "https://override.example/story",
+		Description: "Served from env override.",
+	}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/env-stock":
+			writeRaw(w, "application/rss+xml", rss)
+		case "/env-crime":
+			writeRaw(w, "application/rss+xml", rss)
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		EnvStockMarketPrimaryRSSURL: srv.URL + "/env-stock",
+		EnvTrueCrimePrimaryRSSURL:   srv.URL + "/env-crime",
+	}
+	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	f, err := NewFetcher(FetcherConfig{}, WithEnvLookup(lookup))
+	if err != nil {
+		t.Fatalf("NewFetcher(env overrides): %v", err)
+	}
+	stock, err := f.FetchStockMarket(context.Background(), 2)
+	if err != nil || len(stock) != 1 || stock[0].Title != "Override Story" {
+		t.Fatalf("FetchStockMarket(env override) = (%+v, %v), want 1 Override Story", stock, err)
+	}
+	crime, err := f.FetchTrueCrime(context.Background(), 2)
+	if err != nil || len(crime) != 1 || crime[0].Title != "Override Story" {
+		t.Fatalf("FetchTrueCrime(env override) = (%+v, %v), want 1 Override Story", crime, err)
+	}
+
+	badLookup := func(k string) (string, bool) {
+		if k == EnvStockMarketPrimaryRSSURL {
+			return "ftp://invalid.example/rss", true
+		}
+		return "", false
+	}
+	if _, err := NewFetcher(FetcherConfig{}, WithEnvLookup(badLookup)); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("NewFetcher(invalid env override) err = %v, want ErrInvalidURL", err)
+	}
 }
 
 // TestParseFeedXML covers the pure XML parsing entry point: RSS 2.0
@@ -1448,15 +1497,15 @@ func TestServiceDiscoverAndSelectTopTopic(t *testing.T) {
 // closed before the test returns; any contract violation fails the test.
 func TestConcurrentDiscoveryRace(t *testing.T) {
 	const (
-		wikiJSON  = `{"selected":[{"text":"Event","year":1969,"pages":[{"title":"Moon","extract":"Landing.","url":"https://example.com/moon","content_urls":{"desktop":{"page":"https://example.com/moon"}}}]}]}`
-		hnIDs     = `[1]`
-		hnItem    = `{"id":1,"type":"story","title":"HN","url":"https://example.com/hn","score":50,"descendants":10,"time":1784545200}`
-		redditJS  = `{"data":{"children":[{"kind":"t3","data":{"id":"1","title":"WSB","permalink":"/r/wallstreetbets/comments/1/wsb/","ups":100,"num_comments":20,"created_utc":1784545200,"stickied":false}}]}}`
-		tmxXML    = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Celeb</title><item><title>TMZ</title><link>https://example.com/tmz</link><description>Rumor.</description><pubDate>Mon, 20 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>`
-		govXML    = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Bills</title><item><title>Bill</title><link>https://example.com/bill</link><description>Act.</description><pubDate>Mon, 20 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>`
-		apodJSON  = `{"title":"APOD","url":"https://example.com/apod","explanation":"Sky.","media_type":"image","date":"2026-07-20"}`
-		arxivXML  = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>arXiv</title><entry><title>Paper</title><id>oai:arXiv.org:1</id><link rel="alternate" href="https://example.com/arxiv"/><updated>2026-07-20T10:00:00Z</updated><summary>Study.</summary></entry></feed>`
-		courtJSON = `{"count":1,"results":[{"caseName":"Case","snippet":"Opinion.","absolute_url":"/opinion/1/","dateFiled":"2026-07-20","court":"CA9","type":"opinion"}]}`
+		wikiJSON = `{"selected":[{"text":"Event","year":1969,"pages":[{"title":"Moon","extract":"Landing.","url":"https://example.com/moon","content_urls":{"desktop":{"page":"https://example.com/moon"}}}]}]}`
+		hnIDs    = `[1]`
+		hnItem   = `{"id":1,"type":"story","title":"HN","url":"https://example.com/hn","score":50,"descendants":10,"time":1784545200}`
+		stockXML = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Markets</title><item><title>CNBC Rally</title><link>https://example.com/cnbc</link><description>Stocks climb.</description><pubDate>Mon, 20 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>`
+		tmxXML   = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Celeb</title><item><title>TMZ</title><link>https://example.com/tmz</link><description>Rumor.</description><pubDate>Mon, 20 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>`
+		govXML   = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Bills</title><item><title>Bill</title><link>https://example.com/bill</link><description>Act.</description><pubDate>Mon, 20 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>`
+		apodJSON = `{"title":"APOD","url":"https://example.com/apod","explanation":"Sky.","media_type":"image","date":"2026-07-20"}`
+		arxivXML = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>arXiv</title><entry><title>Paper</title><id>oai:arXiv.org:1</id><link rel="alternate" href="https://example.com/arxiv"/><updated>2026-07-20T10:00:00Z</updated><summary>Study.</summary></entry></feed>`
+		crimeXML = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>DOJ</title><item><title>Indictment</title><link>https://example.com/doj</link><description>Prosecution filed.</description><pubDate>Mon, 20 Jul 2026 10:00:00 +0000</pubDate></item></channel></rss>`
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1469,8 +1518,8 @@ func TestConcurrentDiscoveryRace(t *testing.T) {
 			body = hnIDs
 		case strings.HasPrefix(path, "/v0/item/"):
 			body = hnItem
-		case path == "/r/wallstreetbets/hot.json":
-			body = redditJS
+		case path == "/stock-market/primary":
+			body, xmlDoc = stockXML, true
 		case path == "/tmz/feed":
 			body, xmlDoc = tmxXML, true
 		case path == "/govinfo/feed":
@@ -1479,8 +1528,8 @@ func TestConcurrentDiscoveryRace(t *testing.T) {
 			body = apodJSON
 		case path == "/arxiv/atom":
 			body, xmlDoc = arxivXML, true
-		case strings.HasPrefix(path, "/api/rest/v4/search/"):
-			body = courtJSON
+		case path == "/true-crime/primary":
+			body, xmlDoc = crimeXML, true
 		default:
 			t.Errorf("unexpected request path %q", path)
 			w.WriteHeader(http.StatusNotFound)

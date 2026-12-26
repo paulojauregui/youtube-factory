@@ -3,9 +3,11 @@ package workflows
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
@@ -106,8 +108,8 @@ type ProduceShortOutput struct {
 
 // ProduceShortWorkflow orchestrates end-to-end production of one YouTube Short across the CPU and GPU task queues.
 // Pre-conditions: ctx is a valid Temporal workflow.Context; in.Channel.Slug and in.Channel.Niche are non-empty and in.ChannelID > 0.
-// Post-conditions: registers QueryWorkflowStatus returning a deep snapshot copy, runs discovery, scripting, pre-production, optional gates, the OOM-downgradable video window, compositing and quota-aware upload, returning the terminal ProduceShortOutput or a non-retryable ErrTypeInvalidInput error on bad inputs.
-func ProduceShortWorkflow(ctx workflow.Context, in ProduceShortInput) (ProduceShortOutput, error) {
+// Post-conditions: registers QueryWorkflowStatus returning a deep snapshot copy, runs discovery, scripting, pre-production, optional gates, the OOM-downgradable video window, compositing and quota-aware upload, returning the terminal ProduceShortOutput or a non-retryable ErrTypeInvalidInput error on bad inputs. On any unhandled non-nil error after the run row has been created and while the persisted state is non-terminal, a disconnected context persists db.RunStateFailed with a sanitized, bounded error message without overwriting the returned error.
+func ProduceShortWorkflow(ctx workflow.Context, in ProduceShortInput) (out ProduceShortOutput, retErr error) {
 	if strings.TrimSpace(in.Channel.Slug) == "" || strings.TrimSpace(in.Channel.Niche) == "" || in.ChannelID <= 0 {
 		return ProduceShortOutput{}, temporal.NewNonRetryableApplicationError(
 			"channel slug, niche, and positive channel_id are required",
@@ -126,6 +128,15 @@ func ProduceShortWorkflow(ctx workflow.Context, in ProduceShortInput) (ProduceSh
 	if err := workflow.SetQueryHandler(ctx, QueryWorkflowStatus, query); err != nil {
 		return ProduceShortOutput{}, err
 	}
+	defer func() {
+		if retErr == nil || !r.runCreated || r.persistedState.IsTerminal() {
+			return
+		}
+		disconnCtx, cancel := workflow.NewDisconnectedContext(ctx)
+		defer cancel()
+		errMsg := sanitizeWorkflowErrorMessage(retErr)
+		_ = r.syncState(disconnCtx, db.RunStateFailed, false, &errMsg, nil)
+	}()
 	if err := r.runDiscoveryAndScript(ctx); err != nil {
 		return ProduceShortOutput{}, err
 	}
@@ -181,6 +192,8 @@ type shortRunner struct {
 	in                 ProduceShortInput
 	wfID               string
 	state              db.RunState
+	persistedState     db.RunState
+	runCreated         bool
 	gateVersion        int
 	topic              db.Topic
 	script             script.ShortScript
@@ -327,7 +340,14 @@ func (r *shortRunner) syncState(ctx workflow.Context, state db.RunState, create 
 		sz := r.finalSizeBytes
 		input.FinalSizeBytes = &sz
 	}
-	return workflow.ExecuteActivity(r.cpuCtx(ctx, 30*time.Second, 0, 3), cpuActs.UpdateRunStateActivity, input).Get(ctx, nil)
+	if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 30*time.Second, 0, 3), cpuActs.UpdateRunStateActivity, input).Get(ctx, nil); err != nil {
+		return err
+	}
+	if create {
+		r.runCreated = true
+	}
+	r.persistedState = state
+	return nil
 }
 
 // cpuCtx derives an activity context bound to the CPU task queue.
@@ -413,4 +433,58 @@ func (r *shortRunner) recomputeProvenance() {
 func isAppErrType(err error, errType string) bool {
 	var appErr *temporal.ApplicationError
 	return errors.As(err, &appErr) && appErr.Type() == errType
+}
+
+const maxWorkflowErrorMessageRunes = 500
+
+var (
+	workflowErrURLCredsPattern = regexp.MustCompile(`(://)([^/\s:@]+):([^/\s@]+)@`)
+	workflowErrSecretKVPattern = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization)\s*([=:])\s*([^\s,;'"&]+)`)
+	workflowErrBearerPattern   = regexp.MustCompile(`(?i)\bBearer\s+[^\s,;'"&]+`)
+	workflowErrSpacePattern    = regexp.MustCompile(`\s+`)
+)
+
+// sanitizeWorkflowErrorMessage converts an unhandled workflow error into a
+// single-line, credential-redacted, rune-bounded string suitable for persisting
+// in runs.error_message.
+//
+// Pre-conditions: err may be nil or arbitrarily nested/verbose.
+// Post-conditions: returns a non-empty string of at most
+// maxWorkflowErrorMessageRunes runes free of raw goroutine stack traces,
+// control characters, URL userinfo credentials, Bearer tokens and common
+// key/secret query or key-value assignments. The function is pure and
+// deterministic for Temporal replay safety.
+func sanitizeWorkflowErrorMessage(err error) string {
+	if err == nil {
+		return "workflow execution failed"
+	}
+	msg := err.Error()
+	if idx := strings.Index(msg, "\ngoroutine "); idx >= 0 {
+		msg = msg[:idx]
+	}
+	if idx := strings.Index(msg, "goroutine "); idx > 0 && strings.Contains(msg[idx:], "[running]:") {
+		msg = msg[:idx]
+	}
+	var cleaned strings.Builder
+	cleaned.Grow(len(msg))
+	for _, r := range msg {
+		if unicode.IsControl(r) {
+			cleaned.WriteByte(' ')
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	s := cleaned.String()
+	s = workflowErrURLCredsPattern.ReplaceAllString(s, "${1}[redacted]@")
+	s = workflowErrBearerPattern.ReplaceAllString(s, "Bearer [redacted]")
+	s = workflowErrSecretKVPattern.ReplaceAllString(s, "${1}${2}[redacted]")
+	s = strings.TrimSpace(workflowErrSpacePattern.ReplaceAllString(s, " "))
+	if s == "" {
+		return "workflow execution failed"
+	}
+	runes := []rune(s)
+	if len(runes) > maxWorkflowErrorMessageRunes {
+		return string(runes[:maxWorkflowErrorMessageRunes])
+	}
+	return s
 }

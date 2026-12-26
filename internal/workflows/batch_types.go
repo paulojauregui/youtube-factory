@@ -35,11 +35,12 @@ const (
 	PauseLLMStartToCloseTimeout      = 2 * time.Minute
 	PauseLLMMaxAttempts              = 3
 
-	DefaultDispatcherHourPT        = 0
-	DefaultDispatcherMinutePT      = 5
-	DefaultDispatcherMaxDispatches = 6
-	DefaultDispatcherCandidateCap  = 50
-	DefaultPublishCadenceHours     = 6
+	DefaultDispatcherHourPT              = 0
+	DefaultDispatcherMinutePT            = 5
+	DefaultDispatcherMaxDispatches       = 6
+	DefaultDispatcherCandidateCap        = 50
+	DefaultPublishCadenceHours           = 6
+	DefaultChannelScheduleStaggerMinutes = 20
 
 	ScheduleIDGPUWindowBatch   = "gpu-window-batch-nightly"
 	ScheduleIDUploadDispatcher = "upload-dispatcher-daily"
@@ -360,7 +361,7 @@ func PlanDRRDispatches(candidates []db.DRRCandidate, now time.Time, maxDispatche
 // handing the value to the reconciler; Hour and Minute MUST be valid clocks.
 // Post-conditions: Paused schedules are still reconciled but never fire,
 // OverlapSkip suppresses a new action while the previous one runs, and a non-zero
-// Interval expresses a cadence rather than a daily clock time.
+// Interval expresses a cadence (shifted by Offset) rather than a daily clock time.
 type ScheduleDefinition struct {
 	ID           string        `json:"id"`
 	WorkflowName string        `json:"workflow_name"`
@@ -368,6 +369,7 @@ type ScheduleDefinition struct {
 	Hour         int           `json:"hour"`
 	Minute       int           `json:"minute"`
 	Interval     time.Duration `json:"interval"`
+	Offset       time.Duration `json:"offset,omitempty"`
 	Timezone     string        `json:"timezone"`
 	OverlapSkip  bool          `json:"overlap_skip"`
 	Paused       bool          `json:"paused"`
@@ -443,15 +445,30 @@ func channelConfigFromRow(ch db.Channel, slug string) config.ChannelConfig {
 }
 
 // BuildChannelScheduleDefinitions fans out one per-channel produce-short
-// schedule per entry in channels.
+// schedule per entry in channels with deterministic stagger offsets.
 // Pre-conditions: channels MUST NOT alias a concurrently mutated slice;
 // taskQueue SHOULD be a registered Temporal task queue name (blank falls back
 // to TaskQueueCPU); an empty channels slice is legal.
 // Post-conditions: the result has one definition per channel with a non-blank
-// slug, ordered by trimmed slug, each ID prefixed with ScheduleIDChannelPrefix
-// and unique for distinct slugs; disabled channels are emitted paused and the
-// function never fails. The caller owns the slice and the input is unmodified.
+// slug, ordered by trimmed slug, each ID prefixed with ScheduleIDChannelPrefix,
+// staggered by DefaultChannelScheduleStaggerMinutes per channel so schedules do
+// not fire simultaneously, and unique for distinct slugs; disabled channels are
+// emitted paused and the function never fails. The caller owns the slice and
+// the input is unmodified.
 func BuildChannelScheduleDefinitions(channels []db.Channel, taskQueue string) []ScheduleDefinition {
+	return BuildChannelScheduleDefinitionsWithTier(channels, taskQueue, "")
+}
+
+// BuildChannelScheduleDefinitionsWithTier fans out one per-channel produce-short
+// schedule per entry in channels with deterministic stagger offsets and an
+// optional default preferred video model tier.
+// Pre-conditions: channels MUST NOT alias a concurrently mutated slice;
+// taskQueue SHOULD be a registered Temporal task queue name (blank falls back
+// to TaskQueueCPU); preferredTier is empty or a valid VideoModelTier.
+// Post-conditions: identical to BuildChannelScheduleDefinitions, additionally
+// setting ProduceShortInput.PreferredVideoModelTier to preferredTier on each
+// emitted definition. The caller owns the slice and the input is unmodified.
+func BuildChannelScheduleDefinitionsWithTier(channels []db.Channel, taskQueue string, preferredTier VideoModelTier) []ScheduleDefinition {
 	tq := strings.TrimSpace(taskQueue)
 	if tq == "" {
 		tq = TaskQueueCPU
@@ -462,6 +479,7 @@ func BuildChannelScheduleDefinitions(channels []db.Channel, taskQueue string) []
 		return strings.TrimSpace(rows[i].Slug) < strings.TrimSpace(rows[j].Slug)
 	})
 	defs := make([]ScheduleDefinition, 0, len(rows))
+	idx := 0
 	for _, ch := range rows {
 		slug := strings.TrimSpace(ch.Slug)
 		if slug == "" {
@@ -471,12 +489,27 @@ func BuildChannelScheduleDefinitions(channels []db.Channel, taskQueue string) []
 		if cadence <= 0 {
 			cadence = DefaultPublishCadenceHours
 		}
+		interval := time.Duration(cadence) * time.Hour
+		staggerMin := idx * DefaultChannelScheduleStaggerMinutes
+		offset := (time.Duration(staggerMin) * time.Minute) % interval
 		defs = append(defs, ScheduleDefinition{
-			ID: ScheduleIDChannelPrefix + slug, WorkflowName: "ProduceShortWorkflow", TaskQueue: tq,
-			Interval: time.Duration(cadence) * time.Hour, Timezone: DefaultBatchTimezone,
-			OverlapSkip: true, Paused: !ch.Enabled,
-			Args: []any{ProduceShortInput{Channel: channelConfigFromRow(ch, slug), ChannelID: ch.ID}},
+			ID:           ScheduleIDChannelPrefix + slug,
+			WorkflowName: "ProduceShortWorkflow",
+			TaskQueue:    tq,
+			Hour:         (staggerMin / 60) % 24,
+			Minute:       staggerMin % 60,
+			Interval:     interval,
+			Offset:       offset,
+			Timezone:     DefaultBatchTimezone,
+			OverlapSkip:  true,
+			Paused:       !ch.Enabled,
+			Args: []any{ProduceShortInput{
+				Channel:                 channelConfigFromRow(ch, slug),
+				ChannelID:               ch.ID,
+				PreferredVideoModelTier: preferredTier,
+			}},
 		})
+		idx++
 	}
 	return defs
 }

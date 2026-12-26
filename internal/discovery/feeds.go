@@ -12,7 +12,6 @@ package discovery
 import (
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
@@ -20,14 +19,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 )
-
-// ---------------------------------------------------------------------------
-// Section 3.1 Constants
-// ---------------------------------------------------------------------------
 
 // Discovery tuning constants.
 //
@@ -50,6 +46,15 @@ const (
 	DefaultHTTPTimeout = 15 * time.Second
 	// DefaultNASAAPIKey is used when FetcherConfig.NASAAPIKey is blank.
 	DefaultNASAAPIKey = "DEMO_KEY"
+
+	// EnvStockMarketPrimaryRSSURL overrides Endpoints.StockMarketPrimaryRSSURL.
+	EnvStockMarketPrimaryRSSURL = "DISCOVERY_STOCK_MARKET_PRIMARY_URL"
+	// EnvStockMarketFallbackRSSURL overrides Endpoints.StockMarketFallbackRSSURL.
+	EnvStockMarketFallbackRSSURL = "DISCOVERY_STOCK_MARKET_FALLBACK_URL"
+	// EnvTrueCrimePrimaryRSSURL overrides Endpoints.TrueCrimePrimaryRSSURL.
+	EnvTrueCrimePrimaryRSSURL = "DISCOVERY_TRUE_CRIME_PRIMARY_URL"
+	// EnvTrueCrimeFallbackRSSURL overrides Endpoints.TrueCrimeFallbackRSSURL.
+	EnvTrueCrimeFallbackRSSURL = "DISCOVERY_TRUE_CRIME_FALLBACK_URL"
 )
 
 // Sentinel errors for the discovery package. Callers test with errors.Is.
@@ -73,10 +78,6 @@ var (
 	// ErrNoTopicsFound signals that no topic is available for a channel.
 	ErrNoTopicsFound = errors.New("discovery: no topics found")
 )
-
-// ---------------------------------------------------------------------------
-// Section 3.2 Niche enum
-// ---------------------------------------------------------------------------
 
 // Niche enumerates the 7 content verticals declared in config/channels.yaml.
 //
@@ -137,10 +138,6 @@ func (n Niche) Valid() bool {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Section 3.3 Domain & configuration types
-// ---------------------------------------------------------------------------
-
 // RawCandidate is a single un-deduplicated topic discovered from an upstream source.
 //
 // Pre-conditions: produced by Fetcher adapters; Niche must be Valid and Title
@@ -160,50 +157,79 @@ type RawCandidate struct {
 }
 
 // Endpoints holds every upstream base URL used by the fetcher. Blank fields
-// (except TrueCrimeFallbackRSSURL) fall back to DefaultEndpoints.
+// fall back to environment overrides (where supported) and then
+// DefaultEndpoints.
 //
 // Pre-conditions: non-empty fields must parse as http or https URLs with a
 // non-empty host; validated by NewFetcher.
 // Post-conditions: copied by value into Fetcher, so later caller mutation of a
 // locally built Endpoints cannot affect a constructed Fetcher.
 type Endpoints struct {
-	WikipediaBaseURL         string // default: "https://en.wikipedia.org"
-	HackerNewsBaseURL        string // default: "https://hacker-news.firebaseio.com"
-	HackerNewsItemWebBaseURL string // default: "https://news.ycombinator.com"
-	TechCrunchRSSURL         string // default: "https://techcrunch.com/feed/"
-	RedditBaseURL            string // default: "https://www.reddit.com"
-	YahooFinanceRSSURL       string // default: "https://finance.yahoo.com/news/rssindex"
-	TMZRSSURL                string // default: "https://www.tmz.com/rss.xml"
-	GoogleTrendsRSSURL       string // default: "https://trends.google.com/trending/rss?geo=US"
-	CongressBaseURL          string // default: "https://api.congress.gov"
-	GovInfoBillsRSSURL       string // default: "https://www.govinfo.gov/rss/bills.xml"
-	NASABaseURL              string // default: "https://api.nasa.gov"
-	ArXivAtomURL             string // default: "https://export.arxiv.org/api/query?search_query=cat:cs.AI+OR+cat:physics.pop-ph&sortBy=submittedDate&sortOrder=descending&max_results=5"
-	CourtListenerBaseURL     string // default: "https://www.courtlistener.com"
-	TrueCrimeFallbackRSSURL  string // default: "" (optional fallback RSS when set)
+	WikipediaBaseURL          string // default: "https://en.wikipedia.org"
+	HackerNewsBaseURL         string // default: "https://hacker-news.firebaseio.com"
+	HackerNewsItemWebBaseURL  string // default: "https://news.ycombinator.com"
+	TechCrunchRSSURL          string // default: "https://techcrunch.com/feed/"
+	StockMarketPrimaryRSSURL  string // default: CNBC Finance RSS
+	StockMarketFallbackRSSURL string // default: SEC Press Releases RSS
+	RedditBaseURL             string // deprecated; retained for struct compatibility
+	YahooFinanceRSSURL        string // deprecated; retained for struct compatibility
+	TMZRSSURL                 string // default: "https://www.tmz.com/rss.xml"
+	GoogleTrendsRSSURL        string // default: "https://trends.google.com/trending/rss?geo=US"
+	CongressBaseURL           string // default: "https://api.congress.gov"
+	GovInfoBillsRSSURL        string // default: "https://www.govinfo.gov/rss/bills.xml"
+	NASABaseURL               string // default: "https://api.nasa.gov"
+	ArXivAtomURL              string // default: arXiv cs.AI + physics.pop-ph Atom query
+	TrueCrimePrimaryRSSURL    string // default: DOJ Press Releases RSS
+	CourtListenerBaseURL      string // deprecated; retained for struct compatibility
+	TrueCrimeFallbackRSSURL   string // default: Law & Crime RSS
 }
 
 // DefaultEndpoints returns a fresh Endpoints populated with the production URLs.
 //
 // Pre-conditions: none.
-// Post-conditions: every field is set except TrueCrimeFallbackRSSURL, which is
-// intentionally empty because the true-crime fallback is optional.
+// Post-conditions: every active feed field is populated with a verified
+// unauthenticated http(s) URL; deprecated legacy fields remain empty.
 func DefaultEndpoints() Endpoints {
 	return Endpoints{
-		WikipediaBaseURL:         "https://en.wikipedia.org",
-		HackerNewsBaseURL:        "https://hacker-news.firebaseio.com",
-		HackerNewsItemWebBaseURL: "https://news.ycombinator.com",
-		TechCrunchRSSURL:         "https://techcrunch.com/feed/",
-		RedditBaseURL:            "https://www.reddit.com",
-		YahooFinanceRSSURL:       "https://finance.yahoo.com/news/rssindex",
-		TMZRSSURL:                "https://www.tmz.com/rss.xml",
-		GoogleTrendsRSSURL:       "https://trends.google.com/trending/rss?geo=US",
-		CongressBaseURL:          "https://api.congress.gov",
-		GovInfoBillsRSSURL:       "https://www.govinfo.gov/rss/bills.xml",
-		NASABaseURL:              "https://api.nasa.gov",
-		ArXivAtomURL:             "https://export.arxiv.org/api/query?search_query=cat:cs.AI+OR+cat:physics.pop-ph&sortBy=submittedDate&sortOrder=descending&max_results=5",
-		CourtListenerBaseURL:     "https://www.courtlistener.com",
-		TrueCrimeFallbackRSSURL:  "",
+		WikipediaBaseURL:          "https://en.wikipedia.org",
+		HackerNewsBaseURL:         "https://hacker-news.firebaseio.com",
+		HackerNewsItemWebBaseURL:  "https://news.ycombinator.com",
+		TechCrunchRSSURL:          "https://techcrunch.com/feed/",
+		StockMarketPrimaryRSSURL:  "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664",
+		StockMarketFallbackRSSURL: "https://www.sec.gov/news/pressreleases.rss",
+		TMZRSSURL:                 "https://www.tmz.com/rss.xml",
+		GoogleTrendsRSSURL:        "https://trends.google.com/trending/rss?geo=US",
+		CongressBaseURL:           "https://api.congress.gov",
+		GovInfoBillsRSSURL:        "https://www.govinfo.gov/rss/bills.xml",
+		NASABaseURL:               "https://api.nasa.gov",
+		ArXivAtomURL:              "https://export.arxiv.org/api/query?search_query=cat:cs.AI+OR+cat:physics.pop-ph&sortBy=submittedDate&sortOrder=descending&max_results=5",
+		TrueCrimePrimaryRSSURL:    "https://www.justice.gov/news/rss?type=press_release&m=1",
+		TrueCrimeFallbackRSSURL:   "https://lawandcrime.com/feed/",
+	}
+}
+
+// EndpointsFromEnv reads optional feed URL overrides from lookup.
+//
+// Pre-conditions: lookup may be nil, in which case an empty Endpoints is
+// returned.
+// Post-conditions: only environment variables that are present and non-blank
+// after trimming are populated; unset variables stay empty so callers can
+// merge them with explicit config and DefaultEndpoints.
+func EndpointsFromEnv(lookup func(string) (string, bool)) Endpoints {
+	if lookup == nil {
+		return Endpoints{}
+	}
+	read := func(key string) string {
+		if v, ok := lookup(key); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	return Endpoints{
+		StockMarketPrimaryRSSURL:  read(EnvStockMarketPrimaryRSSURL),
+		StockMarketFallbackRSSURL: read(EnvStockMarketFallbackRSSURL),
+		TrueCrimePrimaryRSSURL:    read(EnvTrueCrimePrimaryRSSURL),
+		TrueCrimeFallbackRSSURL:   read(EnvTrueCrimeFallbackRSSURL),
 	}
 }
 
@@ -255,6 +281,20 @@ func WithNowFunc(fn func() time.Time) FetcherOption {
 	}
 }
 
+// WithEnvLookup overrides the environment lookup function used to resolve
+// optional endpoint overrides during NewFetcher.
+//
+// Pre-conditions: fn may be nil (ignored, keeping os.LookupEnv).
+// Post-conditions: when fn is non-nil, NewFetcher resolves blank endpoint
+// overrides through fn without reading process environment state.
+func WithEnvLookup(fn func(string) (string, bool)) FetcherOption {
+	return func(f *Fetcher) {
+		if fn != nil {
+			f.envLookup = fn
+		}
+	}
+}
+
 // FeedFetcher is the consumer interface consumed by Service.
 //
 // Pre-conditions: implementations must be safe for concurrent use.
@@ -283,66 +323,21 @@ type Fetcher struct {
 	maxBodyBytes   int64
 	httpClient     *http.Client
 	now            func() time.Time
+	envLookup      func(string) (string, bool)
 }
 
-// NewFetcher builds a Fetcher from cfg, filling blanks with documented defaults.
+// NewFetcher builds a Fetcher from cfg, applying environment overrides for
+// blank feed fields and falling back to documented defaults.
 //
-// Pre-conditions: every non-empty Endpoints field must parse as an http or
-// https URL with a non-empty host; TrueCrimeFallbackRSSURL may be empty.
+// Pre-conditions: every non-empty Endpoints field (from cfg or env) must parse
+// as an http or https URL with a non-empty host.
 // Post-conditions: returns a non-nil *Fetcher with a non-nil http.Client and
-// clock; blank Endpoints fields (except TrueCrimeFallbackRSSURL) equal
+// clock; blank Endpoints fields resolve from env overrides then
 // DefaultEndpoints, blank UserAgent equals DefaultUserAgent, MaxBodyBytes <= 0
 // becomes DefaultMaxBodyBytes and blank NASAAPIKey becomes DefaultNASAAPIKey.
 // On invalid input it returns a nil Fetcher and a wrapped ErrInvalidURL or
 // ErrInvalidInput, and the error text never contains the API keys.
 func NewFetcher(cfg FetcherConfig, opts ...FetcherOption) (*Fetcher, error) {
-	defaults := DefaultEndpoints()
-	ep := cfg.Endpoints
-
-	if strings.TrimSpace(ep.WikipediaBaseURL) == "" {
-		ep.WikipediaBaseURL = defaults.WikipediaBaseURL
-	}
-	if strings.TrimSpace(ep.HackerNewsBaseURL) == "" {
-		ep.HackerNewsBaseURL = defaults.HackerNewsBaseURL
-	}
-	if strings.TrimSpace(ep.HackerNewsItemWebBaseURL) == "" {
-		ep.HackerNewsItemWebBaseURL = defaults.HackerNewsItemWebBaseURL
-	}
-	if strings.TrimSpace(ep.TechCrunchRSSURL) == "" {
-		ep.TechCrunchRSSURL = defaults.TechCrunchRSSURL
-	}
-	if strings.TrimSpace(ep.RedditBaseURL) == "" {
-		ep.RedditBaseURL = defaults.RedditBaseURL
-	}
-	if strings.TrimSpace(ep.YahooFinanceRSSURL) == "" {
-		ep.YahooFinanceRSSURL = defaults.YahooFinanceRSSURL
-	}
-	if strings.TrimSpace(ep.TMZRSSURL) == "" {
-		ep.TMZRSSURL = defaults.TMZRSSURL
-	}
-	if strings.TrimSpace(ep.GoogleTrendsRSSURL) == "" {
-		ep.GoogleTrendsRSSURL = defaults.GoogleTrendsRSSURL
-	}
-	if strings.TrimSpace(ep.CongressBaseURL) == "" {
-		ep.CongressBaseURL = defaults.CongressBaseURL
-	}
-	if strings.TrimSpace(ep.GovInfoBillsRSSURL) == "" {
-		ep.GovInfoBillsRSSURL = defaults.GovInfoBillsRSSURL
-	}
-	if strings.TrimSpace(ep.NASABaseURL) == "" {
-		ep.NASABaseURL = defaults.NASABaseURL
-	}
-	if strings.TrimSpace(ep.ArXivAtomURL) == "" {
-		ep.ArXivAtomURL = defaults.ArXivAtomURL
-	}
-	if strings.TrimSpace(ep.CourtListenerBaseURL) == "" {
-		ep.CourtListenerBaseURL = defaults.CourtListenerBaseURL
-	}
-
-	if err := validateEndpoints(ep); err != nil {
-		return nil, err
-	}
-
 	userAgent := strings.TrimSpace(cfg.UserAgent)
 	if userAgent == "" {
 		userAgent = DefaultUserAgent
@@ -357,13 +352,13 @@ func NewFetcher(cfg FetcherConfig, opts ...FetcherOption) (*Fetcher, error) {
 	}
 
 	f := &Fetcher{
-		endpoints:      ep,
 		congressAPIKey: strings.TrimSpace(cfg.CongressAPIKey),
 		nasaAPIKey:     nasaKey,
 		userAgent:      userAgent,
 		maxBodyBytes:   maxBody,
 		httpClient:     newDefaultHTTPClient(),
 		now:            time.Now,
+		envLookup:      os.LookupEnv,
 	}
 
 	for _, opt := range opts {
@@ -377,13 +372,57 @@ func NewFetcher(cfg FetcherConfig, opts ...FetcherOption) (*Fetcher, error) {
 	if f.now == nil {
 		f.now = time.Now
 	}
+	if f.envLookup == nil {
+		f.envLookup = os.LookupEnv
+	}
+
+	ep := mergeEndpoints(cfg.Endpoints, EndpointsFromEnv(f.envLookup), DefaultEndpoints())
+	if err := validateEndpoints(ep); err != nil {
+		return nil, err
+	}
+	f.endpoints = ep
 	return f, nil
+}
+
+// mergeEndpoints combines explicit endpoints, env overrides and defaults.
+//
+// Pre-conditions: explicit, envOverrides and defaults are value copies.
+// Post-conditions: each field prefers explicit, then envOverrides, then defaults.
+func mergeEndpoints(explicit, envOverrides, defaults Endpoints) Endpoints {
+	pick := func(a, b, c string) string {
+		if v := strings.TrimSpace(a); v != "" {
+			return v
+		}
+		if v := strings.TrimSpace(b); v != "" {
+			return v
+		}
+		return strings.TrimSpace(c)
+	}
+	return Endpoints{
+		WikipediaBaseURL:          pick(explicit.WikipediaBaseURL, envOverrides.WikipediaBaseURL, defaults.WikipediaBaseURL),
+		HackerNewsBaseURL:         pick(explicit.HackerNewsBaseURL, envOverrides.HackerNewsBaseURL, defaults.HackerNewsBaseURL),
+		HackerNewsItemWebBaseURL:  pick(explicit.HackerNewsItemWebBaseURL, envOverrides.HackerNewsItemWebBaseURL, defaults.HackerNewsItemWebBaseURL),
+		TechCrunchRSSURL:          pick(explicit.TechCrunchRSSURL, envOverrides.TechCrunchRSSURL, defaults.TechCrunchRSSURL),
+		StockMarketPrimaryRSSURL:  pick(explicit.StockMarketPrimaryRSSURL, envOverrides.StockMarketPrimaryRSSURL, defaults.StockMarketPrimaryRSSURL),
+		StockMarketFallbackRSSURL: pick(explicit.StockMarketFallbackRSSURL, envOverrides.StockMarketFallbackRSSURL, defaults.StockMarketFallbackRSSURL),
+		RedditBaseURL:             pick(explicit.RedditBaseURL, envOverrides.RedditBaseURL, defaults.RedditBaseURL),
+		YahooFinanceRSSURL:        pick(explicit.YahooFinanceRSSURL, envOverrides.YahooFinanceRSSURL, defaults.YahooFinanceRSSURL),
+		TMZRSSURL:                 pick(explicit.TMZRSSURL, envOverrides.TMZRSSURL, defaults.TMZRSSURL),
+		GoogleTrendsRSSURL:        pick(explicit.GoogleTrendsRSSURL, envOverrides.GoogleTrendsRSSURL, defaults.GoogleTrendsRSSURL),
+		CongressBaseURL:           pick(explicit.CongressBaseURL, envOverrides.CongressBaseURL, defaults.CongressBaseURL),
+		GovInfoBillsRSSURL:        pick(explicit.GovInfoBillsRSSURL, envOverrides.GovInfoBillsRSSURL, defaults.GovInfoBillsRSSURL),
+		NASABaseURL:               pick(explicit.NASABaseURL, envOverrides.NASABaseURL, defaults.NASABaseURL),
+		ArXivAtomURL:              pick(explicit.ArXivAtomURL, envOverrides.ArXivAtomURL, defaults.ArXivAtomURL),
+		TrueCrimePrimaryRSSURL:    pick(explicit.TrueCrimePrimaryRSSURL, envOverrides.TrueCrimePrimaryRSSURL, defaults.TrueCrimePrimaryRSSURL),
+		CourtListenerBaseURL:      pick(explicit.CourtListenerBaseURL, envOverrides.CourtListenerBaseURL, defaults.CourtListenerBaseURL),
+		TrueCrimeFallbackRSSURL:   pick(explicit.TrueCrimeFallbackRSSURL, envOverrides.TrueCrimeFallbackRSSURL, defaults.TrueCrimeFallbackRSSURL),
+	}
 }
 
 // validateEndpoints asserts every non-empty Endpoints field is an http(s) URL
 // with a host.
 //
-// Pre-conditions: ep is a fully defaulted Endpoints value.
+// Pre-conditions: ep is a fully merged Endpoints value.
 // Post-conditions: returns nil when all URLs are valid, otherwise a wrapped
 // ErrInvalidURL naming the offending field only (never any secret).
 func validateEndpoints(ep Endpoints) error {
@@ -395,6 +434,8 @@ func validateEndpoints(ep Endpoints) error {
 		{"HackerNewsBaseURL", ep.HackerNewsBaseURL},
 		{"HackerNewsItemWebBaseURL", ep.HackerNewsItemWebBaseURL},
 		{"TechCrunchRSSURL", ep.TechCrunchRSSURL},
+		{"StockMarketPrimaryRSSURL", ep.StockMarketPrimaryRSSURL},
+		{"StockMarketFallbackRSSURL", ep.StockMarketFallbackRSSURL},
 		{"RedditBaseURL", ep.RedditBaseURL},
 		{"YahooFinanceRSSURL", ep.YahooFinanceRSSURL},
 		{"TMZRSSURL", ep.TMZRSSURL},
@@ -403,6 +444,7 @@ func validateEndpoints(ep Endpoints) error {
 		{"GovInfoBillsRSSURL", ep.GovInfoBillsRSSURL},
 		{"NASABaseURL", ep.NASABaseURL},
 		{"ArXivAtomURL", ep.ArXivAtomURL},
+		{"TrueCrimePrimaryRSSURL", ep.TrueCrimePrimaryRSSURL},
 		{"CourtListenerBaseURL", ep.CourtListenerBaseURL},
 		{"TrueCrimeFallbackRSSURL", ep.TrueCrimeFallbackRSSURL},
 	}
@@ -460,10 +502,6 @@ func newDefaultHTTPClient() *http.Client {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Section 3.4 Fetch dispatch
-// ---------------------------------------------------------------------------
-
 // Fetch dispatches to the adapter for niche.
 //
 // Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), niche must be
@@ -516,10 +554,6 @@ func resolveLimit(limit, def int) int {
 	return limit
 }
 
-// ---------------------------------------------------------------------------
-// HTTP helpers (bounded, secret safe)
-// ---------------------------------------------------------------------------
-
 // redactSecrets removes api_key query parameters and configured keys from s.
 //
 // Pre-conditions: s may be any string, including a *url.Error text.
@@ -539,6 +573,42 @@ func (f *Fetcher) redactSecrets(s string) string {
 		}
 	}
 	return out
+}
+
+// redactError scrubs every secret from err's message while preserving its
+// sentinel identity.
+//
+// Pre-conditions: err may be nil.
+// Post-conditions: the returned error's Error() text contains neither
+// "api_key=" nor a configured API key value; nil stays nil. When err wraps one
+// of ErrFeedUnavailable, ErrFeedDecode, ErrFeedPayloadTooLarge, ErrInvalidURL
+// or ErrInvalidInput, the returned error still satisfies errors.Is for that
+// sentinel.
+func (f *Fetcher) redactError(err error) error {
+	if err == nil || f == nil {
+		return err
+	}
+	cleaned := f.redactSecrets(err.Error())
+	if cleaned == err.Error() {
+		return err
+	}
+	for _, sentinel := range []error{
+		ErrFeedUnavailable,
+		ErrFeedDecode,
+		ErrFeedPayloadTooLarge,
+		ErrInvalidURL,
+		ErrInvalidInput,
+	} {
+		if !errors.Is(err, sentinel) {
+			continue
+		}
+		detail := strings.TrimPrefix(cleaned, sentinel.Error()+": ")
+		if detail == "" {
+			return sentinel
+		}
+		return fmt.Errorf("%w: %s", sentinel, detail)
+	}
+	return errors.New(cleaned)
 }
 
 // stripAPIKeyParams redacts every api_key=<value> occurrence in s.
@@ -666,27 +736,6 @@ func (f *Fetcher) fetchFeed(ctx context.Context, feedURL string, niche Niche, so
 	return ParseFeedXML(strings.NewReader(string(body)), niche, sourceName, feedURL, limit)
 }
 
-// joinBaseURL appends path to base, honoring absolute URLs in path.
-//
-// Pre-conditions: base must be a valid http(s) URL; path may be empty or an
-// absolute URL.
-// Post-conditions: returns a single-slash-joined absolute URL; blank path
-// yields base.
-func joinBaseURL(base, path string) string {
-	base = strings.TrimRight(strings.TrimSpace(base), "/")
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return base
-	}
-	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		return path
-	}
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	return base + path
-}
-
 // cleanText strips HTML tags, decodes entities, collapses whitespace and
 // truncates s to DefaultMaxSummaryRunes runes.
 //
@@ -734,8 +783,8 @@ func firstNonEmpty(values ...string) string {
 // parseDate tries the documented date layouts in order.
 //
 // Pre-conditions: value may be any string; layouts must be non-empty.
-// Post-conditions: returns the first successful parse (UTC normalized) or the
-// zero time when no layout matches.
+// Post-conditions: returns the first successful parse or the zero time when no
+// layout matches.
 func parseDate(value string, layouts ...string) time.Time {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -760,988 +809,4 @@ var feedDateLayouts = []string{
 	"2006-01-02",
 	"Mon, 2 Jan 2006 15:04:05 -0700",
 	"Mon, 2 Jan 2006 15:04:05 MST",
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.1 History (Wikipedia On This Day)
-// ---------------------------------------------------------------------------
-
-// wikipediaSelectedResponse models the OnThisDay "selected" feed.
-//
-// Pre-conditions: decoded from the Wikipedia REST feed only.
-// Post-conditions: read-only value used to build RawCandidate values.
-type wikipediaSelectedResponse struct {
-	Selected []struct {
-		Text  string `json:"text"`
-		Year  int    `json:"year"`
-		Years []struct {
-			Text string `json:"text"`
-			Year int    `json:"year"`
-		} `json:"years"`
-		Pages []struct {
-			Title       string `json:"title"`
-			Description string `json:"description"`
-			Extract     string `json:"extract"`
-			URL         string `json:"url"`
-			ContentURLs struct {
-				Desktop struct {
-					Page string `json:"page"`
-				} `json:"desktop"`
-			} `json:"content_urls"`
-		} `json:"pages"`
-	} `json:"selected"`
-}
-
-// FetchHistory returns historical "On This Day" events for date.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil. A zero date selects
-// f.now().UTC().
-// Post-conditions: returns at most limit candidates (default
-// DefaultHistoryFetchLimit) tagged SourceName "wikipedia-onthisday", each with
-// a bracketed year title when the event year is known, a cleaned summary
-// truncated to DefaultMaxSummaryRunes, a page or request SourceURL and
-// PublishedAt at midnight UTC of the requested day. On upstream failure a
-// wrapped ErrFeedUnavailable, ErrFeedPayloadTooLarge or ErrFeedDecode is
-// returned.
-func (f *Fetcher) FetchHistory(ctx context.Context, date time.Time, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	if date.IsZero() {
-		date = f.now().UTC()
-	}
-	limit = resolveLimit(limit, DefaultHistoryFetchLimit)
-
-	endpoint := fmt.Sprintf("%s/api/rest_v1/feed/onthisday/selected/%02d/%02d",
-		strings.TrimRight(f.endpoints.WikipediaBaseURL, "/"),
-		int(date.Month()), date.Day())
-
-	var payload wikipediaSelectedResponse
-	if err := f.doJSON(ctx, endpoint, &payload); err != nil {
-		return nil, err
-	}
-
-	published := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC)
-	out := make([]RawCandidate, 0, limit)
-	for _, ev := range payload.Selected {
-		if len(out) >= limit {
-			break
-		}
-		text := cleanText(ev.Text)
-		if text == "" && len(ev.Years) > 0 {
-			text = cleanText(ev.Years[0].Text)
-		}
-		if text == "" {
-			continue
-		}
-		title := text
-		if ev.Year != 0 {
-			title = fmt.Sprintf("[%d] %s", ev.Year, text)
-		}
-
-		summary := ""
-		sourceURL := ""
-		if len(ev.Pages) > 0 {
-			summary = cleanText(ev.Pages[0].Extract)
-			sourceURL = strings.TrimSpace(ev.Pages[0].ContentURLs.Desktop.Page)
-		}
-		if summary == "" {
-			summary = text
-		}
-		summary = truncateRunes(summary, DefaultMaxSummaryRunes)
-		if sourceURL == "" {
-			sourceURL = endpoint
-		}
-
-		out = append(out, RawCandidate{
-			Niche:       NicheHistory,
-			Title:       title,
-			Summary:     summary,
-			SourceURL:   sourceURL,
-			SourceName:  "wikipedia-onthisday",
-			PublishedAt: published,
-		})
-	}
-	return out, nil
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.2 Tech news (Hacker News, TechCrunch fallback)
-// ---------------------------------------------------------------------------
-
-// hnItem models a Hacker News Firebase item.
-//
-// Pre-conditions: decoded from /v0/item/<id>.json only.
-// Post-conditions: read-only value used to build RawCandidate values.
-type hnItem struct {
-	ID          int64    `json:"id"`
-	Title       string   `json:"title"`
-	URL         string   `json:"url"`
-	Score       int      `json:"score"`
-	Descendants int      `json:"descendants"`
-	Time        int64    `json:"time"`
-	Deleted     bool     `json:"deleted"`
-	Dead        bool     `json:"dead"`
-	Type        string   `json:"type"`
-	Text        string   `json:"text"`
-	Parents     []int64  `json:"parents"`
-	Kids        []int64  `json:"kids"`
-	Parts       []int64  `json:"parts"`
-	By          string   `json:"by"`
-	Tags        []string `json:"tags"`
-}
-
-// FetchTechNews returns trending technology stories.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil.
-// Post-conditions: returns at most limit candidates (default DefaultFetchLimit)
-// from Hacker News tagged "hackernews" with engagement populated, or from the
-// TechCrunch RSS fallback tagged "techcrunch-rss". Blank or deleted items are
-// skipped; when every Hacker News item fails the TechCrunch fallback runs, and
-// if it fails too a joined error combining both causes is returned. Messages
-// never contain credentials.
-func (f *Fetcher) FetchTechNews(ctx context.Context, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultFetchLimit)
-
-	candidates, primaryErr := f.fetchHackerNews(ctx, limit)
-	if primaryErr == nil && len(candidates) > 0 {
-		return candidates, nil
-	}
-
-	fallback, fallbackErr := f.fetchFeed(ctx, f.endpoints.TechCrunchRSSURL, NicheTechNews, "techcrunch-rss", limit)
-	if fallbackErr == nil && len(fallback) > 0 {
-		return fallback, nil
-	}
-	if primaryErr == nil {
-		primaryErr = fmt.Errorf("%w: hackernews returned no candidates", ErrFeedUnavailable)
-	}
-	if fallbackErr == nil {
-		fallbackErr = fmt.Errorf("%w: techcrunch returned no candidates", ErrFeedUnavailable)
-	}
-	return nil, errors.Join(primaryErr, fallbackErr)
-}
-
-// fetchHackerNews retrieves the top limit stories from the Hacker News API.
-//
-// Pre-conditions: f must be non-nil, limit > 0, ctx must be non-nil.
-// Post-conditions: returns candidates tagged "hackernews" in feed order with
-// Upvotes, Comments and HasEngagement set; blank titles and deleted/missing
-// items are skipped. Errors only when the top-stories list fails or every item
-// request failed.
-func (f *Fetcher) fetchHackerNews(ctx context.Context, limit int) ([]RawCandidate, error) {
-	base := strings.TrimRight(f.endpoints.HackerNewsBaseURL, "/")
-	var ids []int64
-	if err := f.doJSON(ctx, base+"/v0/topstories.json", &ids); err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
-		return nil, fmt.Errorf("%w: hackernews returned no story ids", ErrFeedUnavailable)
-	}
-	if len(ids) > limit {
-		ids = ids[:limit]
-	}
-
-	out := make([]RawCandidate, 0, len(ids))
-	itemFailures := 0
-	for _, id := range ids {
-		var item hnItem
-		if err := f.doJSON(ctx, fmt.Sprintf("%s/v0/item/%d.json", base, id), &item); err != nil {
-			itemFailures++
-			continue
-		}
-		title := cleanText(item.Title)
-		if title == "" || item.Deleted || item.Dead {
-			continue
-		}
-		sourceURL := strings.TrimSpace(item.URL)
-		if sourceURL == "" {
-			sourceURL = fmt.Sprintf("%s/item?id=%d", strings.TrimRight(f.endpoints.HackerNewsItemWebBaseURL, "/"), id)
-		}
-		cand := RawCandidate{
-			Niche:         NicheTechNews,
-			Title:         title,
-			Summary:       cleanText(fmt.Sprintf("Hacker News trending story (%d points, %d comments): %s", item.Score, item.Descendants, title)),
-			SourceURL:     sourceURL,
-			SourceName:    "hackernews",
-			Upvotes:       item.Score,
-			Comments:      item.Descendants,
-			HasEngagement: true,
-		}
-		if item.Time > 0 {
-			cand.PublishedAt = time.Unix(item.Time, 0).UTC()
-		}
-		out = append(out, cand)
-	}
-	if len(out) == 0 && itemFailures > 0 {
-		return nil, fmt.Errorf("%w: hackernews items unavailable", ErrFeedUnavailable)
-	}
-	return out, nil
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.3 Stock market (Reddit r/wallstreetbets, Yahoo Finance fallback)
-// ---------------------------------------------------------------------------
-
-// redditListing models a Reddit listing JSON document.
-//
-// Pre-conditions: decoded from /r/<sub>/hot.json only.
-// Post-conditions: read-only value used to build RawCandidate values.
-type redditListing struct {
-	Data struct {
-		Children []struct {
-			Kind string         `json:"kind"`
-			Data redditPostData `json:"data"`
-		} `json:"children"`
-	} `json:"data"`
-}
-
-// redditPostData models a single Reddit post.
-//
-// Pre-conditions: decoded from a Reddit listing only.
-// Post-conditions: read-only value used to build RawCandidate values.
-type redditPostData struct {
-	ID          string  `json:"id"`
-	Title       string  `json:"title"`
-	Selftext    string  `json:"selftext"`
-	Permalink   string  `json:"permalink"`
-	URL         string  `json:"url"`
-	Ups         int     `json:"ups"`
-	NumComments int     `json:"num_comments"`
-	CreatedUTC  float64 `json:"created_utc"`
-	Stickied    bool    `json:"stickied"`
-	Author      string  `json:"author"`
-	Subreddit   string  `json:"subreddit"`
-	Score       int     `json:"score"`
-}
-
-// FetchStockMarket returns market discussion candidates.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil.
-// Post-conditions: returns at most limit candidates (default DefaultFetchLimit)
-// from r/wallstreetbets tagged "reddit-wsb" with stickied and blank-title posts
-// skipped and engagement populated, or from the Yahoo Finance RSS fallback
-// tagged "yahoo-finance-rss" when Reddit errors or yields nothing usable. A
-// joined error is returned only when both sources fail.
-func (f *Fetcher) FetchStockMarket(ctx context.Context, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultFetchLimit)
-
-	candidates, primaryErr := f.fetchRedditWallStreetBets(ctx, limit)
-	if primaryErr == nil && len(candidates) > 0 {
-		return candidates, nil
-	}
-
-	fallback, fallbackErr := f.fetchFeed(ctx, f.endpoints.YahooFinanceRSSURL, NicheStockMarket, "yahoo-finance-rss", limit)
-	if fallbackErr == nil && len(fallback) > 0 {
-		return fallback, nil
-	}
-	if primaryErr == nil {
-		primaryErr = fmt.Errorf("%w: reddit returned no non-stickied candidates", ErrFeedUnavailable)
-	}
-	if fallbackErr == nil {
-		fallbackErr = fmt.Errorf("%w: yahoo finance returned no candidates", ErrFeedUnavailable)
-	}
-	return nil, errors.Join(primaryErr, fallbackErr)
-}
-
-// fetchRedditWallStreetBets retrieves hot r/wallstreetbets posts.
-//
-// Pre-conditions: f must be non-nil, limit > 0, ctx must be non-nil.
-// Post-conditions: returns at most limit non-stickied candidates tagged
-// "reddit-wsb" in feed order; transport failures are returned wrapped as
-// ErrFeedUnavailable.
-func (f *Fetcher) fetchRedditWallStreetBets(ctx context.Context, limit int) ([]RawCandidate, error) {
-	base := strings.TrimRight(f.endpoints.RedditBaseURL, "/")
-	endpoint := fmt.Sprintf("%s/r/wallstreetbets/hot.json?limit=%d", base, limit)
-
-	var listing redditListing
-	if err := f.doJSON(ctx, endpoint, &listing); err != nil {
-		return nil, err
-	}
-
-	out := make([]RawCandidate, 0, limit)
-	for _, child := range listing.Data.Children {
-		if len(out) >= limit {
-			break
-		}
-		post := child.Data
-		if post.Stickied {
-			continue
-		}
-		title := cleanText(post.Title)
-		if title == "" {
-			continue
-		}
-		summary := cleanText(post.Selftext)
-		if summary == "" {
-			summary = title
-		}
-		summary = truncateRunes(summary, DefaultMaxSummaryRunes)
-
-		sourceURL := firstNonEmpty(post.Permalink, post.URL)
-		joined := joinBaseURL(f.endpoints.RedditBaseURL, sourceURL)
-		if joined == "" {
-			joined = endpoint
-		}
-
-		cand := RawCandidate{
-			Niche:         NicheStockMarket,
-			Title:         title,
-			Summary:       summary,
-			SourceURL:     joined,
-			SourceName:    "reddit-wsb",
-			Upvotes:       post.Ups,
-			Comments:      post.NumComments,
-			HasEngagement: true,
-		}
-		if post.CreatedUTC > 0 {
-			cand.PublishedAt = time.Unix(int64(post.CreatedUTC), 0).UTC()
-		}
-		out = append(out, cand)
-	}
-	return out, nil
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.4 Celebrity (TMZ, Google Trends fallback)
-// ---------------------------------------------------------------------------
-
-// FetchCelebrity returns celebrity news candidates.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil.
-// Post-conditions: returns at most limit candidates (default DefaultFetchLimit)
-// from the TMZ RSS feed tagged "tmz-rss", or from the Google Trends RSS
-// fallback tagged "google-trends-rss" when TMZ errors or yields nothing. A
-// joined error is returned only when both sources fail.
-func (f *Fetcher) FetchCelebrity(ctx context.Context, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultFetchLimit)
-
-	candidates, primaryErr := f.fetchFeed(ctx, f.endpoints.TMZRSSURL, NicheCelebrity, "tmz-rss", limit)
-	if primaryErr == nil && len(candidates) > 0 {
-		return candidates, nil
-	}
-
-	fallback, fallbackErr := f.fetchFeed(ctx, f.endpoints.GoogleTrendsRSSURL, NicheCelebrity, "google-trends-rss", limit)
-	if fallbackErr == nil && len(fallback) > 0 {
-		return fallback, nil
-	}
-	if primaryErr == nil {
-		primaryErr = fmt.Errorf("%w: tmz returned no candidates", ErrFeedUnavailable)
-	}
-	if fallbackErr == nil {
-		fallbackErr = fmt.Errorf("%w: google trends returned no candidates", ErrFeedUnavailable)
-	}
-	return nil, errors.Join(primaryErr, fallbackErr)
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.5 Politics & laws (Congress.gov, GovInfo fallback)
-// ---------------------------------------------------------------------------
-
-// congressResponse models the Congress.gov /v3/bill listing.
-//
-// Pre-conditions: decoded from the Congress.gov REST API only.
-// Post-conditions: read-only value used to build RawCandidate values; it never
-// carries the API key.
-type congressResponse struct {
-	Bills []struct {
-		Title        string `json:"title"`
-		Type         string `json:"type"`
-		Number       string `json:"number"`
-		URL          string `json:"url"`
-		UpdateDate   string `json:"updateDate"`
-		LatestAction struct {
-			Text       string `json:"text"`
-			ActionDate string `json:"actionDate"`
-		} `json:"latestAction"`
-	} `json:"bills"`
-}
-
-// FetchPoliticsLaws returns legislative candidates.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil.
-// Post-conditions: when a CongressAPIKey is configured the Congress.gov REST
-// API is queried first (candidates tagged "congress-gov"); otherwise, or when
-// it errors or yields nothing, the GovInfo bills RSS feed is used and tagged
-// "govinfo-bills-rss". Returns at most limit candidates (default
-// DefaultFetchLimit). No returned error, message or wrapped cause ever contains
-// the Congress API key.
-func (f *Fetcher) FetchPoliticsLaws(ctx context.Context, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultFetchLimit)
-
-	var primaryErr error
-	if strings.TrimSpace(f.congressAPIKey) != "" {
-		candidates, err := f.fetchCongressBills(ctx, limit)
-		if err == nil && len(candidates) > 0 {
-			return candidates, nil
-		}
-		primaryErr = err
-		if primaryErr == nil {
-			primaryErr = fmt.Errorf("%w: congress.gov returned no candidates", ErrFeedUnavailable)
-		}
-	}
-
-	fallback, fallbackErr := f.fetchFeed(ctx, f.endpoints.GovInfoBillsRSSURL, NichePoliticsLaws, "govinfo-bills-rss", limit)
-	if fallbackErr == nil && len(fallback) > 0 {
-		return fallback, nil
-	}
-	if primaryErr == nil {
-		primaryErr = fmt.Errorf("%w: congress api key not configured", ErrFeedUnavailable)
-	}
-	if fallbackErr == nil {
-		fallbackErr = fmt.Errorf("%w: govinfo returned no candidates", ErrFeedUnavailable)
-	}
-	return nil, errors.Join(primaryErr, fallbackErr)
-}
-
-// fetchCongressBills queries the Congress.gov bill listing.
-//
-// Pre-conditions: f must be non-nil, f.congressAPIKey must be non-blank,
-// limit > 0 and ctx must be non-nil.
-// Post-conditions: returns at most limit candidates tagged "congress-gov";
-// every error is returned via the redacting wrapper so the configured API key
-// can never appear in the message.
-func (f *Fetcher) fetchCongressBills(ctx context.Context, limit int) ([]RawCandidate, error) {
-	endpoint := fmt.Sprintf("%s/v3/bill?api_key=%s&limit=%d&format=json",
-		strings.TrimRight(f.endpoints.CongressBaseURL, "/"),
-		url.QueryEscape(f.congressAPIKey), limit)
-
-	var payload congressResponse
-	if err := f.doJSON(ctx, endpoint, &payload); err != nil {
-		return nil, f.redactError(err)
-	}
-
-	out := make([]RawCandidate, 0, limit)
-	for _, b := range payload.Bills {
-		if len(out) >= limit {
-			break
-		}
-		title := strings.TrimSpace(b.Title)
-		if title == "" {
-			continue
-		}
-		if bt := strings.TrimSpace(b.Type); bt != "" {
-			if num := strings.TrimSpace(b.Number); num != "" {
-				title = strings.TrimSpace(fmt.Sprintf("%s %s: %s", bt, num, title))
-			} else {
-				title = strings.TrimSpace(fmt.Sprintf("%s: %s", bt, title))
-			}
-		} else if num := strings.TrimSpace(b.Number); num != "" {
-			title = strings.TrimSpace(fmt.Sprintf("%s: %s", num, title))
-		}
-
-		actionText := cleanText(b.LatestAction.Text)
-		var summary string
-		if actionText != "" {
-			summary = truncateRunes("Latest Action: "+actionText, DefaultMaxSummaryRunes)
-		} else {
-			summary = truncateRunes(title, DefaultMaxSummaryRunes)
-		}
-
-		sourceURL := strings.TrimSpace(b.URL)
-		if sourceURL == "" {
-			sourceURL = "https://www.congress.gov"
-		}
-
-		cand := RawCandidate{
-			Niche:      NichePoliticsLaws,
-			Title:      title,
-			Summary:    summary,
-			SourceURL:  sourceURL,
-			SourceName: "congress-gov",
-		}
-		if t := parseDate(b.LatestAction.ActionDate, "2006-01-02"); !t.IsZero() {
-			cand.PublishedAt = t.UTC()
-		} else if t := parseDate(b.UpdateDate, "2006-01-02", time.RFC3339); !t.IsZero() {
-			cand.PublishedAt = t.UTC()
-		}
-		out = append(out, cand)
-	}
-	return out, nil
-}
-
-// redactError scrubs every secret from err's message while preserving its
-// sentinel identity.
-//
-// Pre-conditions: err may be nil.
-// Post-conditions: the returned error's Error() text contains neither
-// "api_key=" nor a configured API key value; nil stays nil. When err wraps one
-// of ErrFeedUnavailable, ErrFeedDecode, ErrFeedPayloadTooLarge, ErrInvalidURL
-// or ErrInvalidInput, the returned error still satisfies errors.Is for that
-// sentinel (the sentinel is re-wrapped around the cleaned detail), so redaction
-// never degrades errors.Is based control flow.
-func (f *Fetcher) redactError(err error) error {
-	if err == nil || f == nil {
-		return err
-	}
-	cleaned := f.redactSecrets(err.Error())
-	if cleaned == err.Error() {
-		return err
-	}
-	for _, sentinel := range []error{
-		ErrFeedUnavailable,
-		ErrFeedDecode,
-		ErrFeedPayloadTooLarge,
-		ErrInvalidURL,
-		ErrInvalidInput,
-	} {
-		if !errors.Is(err, sentinel) {
-			continue
-		}
-		detail := strings.TrimPrefix(cleaned, sentinel.Error()+": ")
-		if detail == "" {
-			return sentinel
-		}
-		return fmt.Errorf("%w: %s", sentinel, detail)
-	}
-	return errors.New(cleaned)
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.6 Science (NASA APOD + arXiv)
-// ---------------------------------------------------------------------------
-
-// nasaAPODResponse models the NASA APOD document.
-//
-// Pre-conditions: decoded from /planetary/apod only.
-// Post-conditions: read-only value used to build RawCandidate values; it never
-// carries the API key.
-type nasaAPODResponse struct {
-	Title       string `json:"title"`
-	Explanation string `json:"explanation"`
-	HDURL       string `json:"hdurl"`
-	URL         string `json:"url"`
-	Date        string `json:"date"`
-	Copyright   string `json:"copyright"`
-	MediaType   string `json:"media_type"`
-}
-
-// FetchScience returns science candidates from NASA APOD and arXiv.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil.
-// Post-conditions: returns at most limit candidates (default DefaultFetchLimit)
-// combining NASA APOD ("nasa-apod") and arXiv ("arxiv-atom") results. Partial
-// success is resilient: if one source fails but the other yields at least one
-// candidate, those candidates are returned with a nil error. An error is
-// returned only when both sources fail or yield nothing, and no returned error
-// ever contains the NASA API key.
-func (f *Fetcher) FetchScience(ctx context.Context, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultFetchLimit)
-
-	apod, apodErr := f.fetchNASAPOD(ctx)
-	arxiv, arxivErr := f.fetchFeed(ctx, f.endpoints.ArXivAtomURL, NicheScience, "arxiv-atom", limit)
-
-	out := make([]RawCandidate, 0, limit)
-	if apodErr == nil {
-		out = append(out, apod...)
-	}
-	if arxivErr == nil {
-		out = append(out, arxiv...)
-	}
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	if len(out) > 0 {
-		return out, nil
-	}
-	if apodErr == nil {
-		apodErr = fmt.Errorf("%w: nasa apod returned no candidates", ErrFeedUnavailable)
-	}
-	if arxivErr == nil {
-		arxivErr = fmt.Errorf("%w: arxiv returned no candidates", ErrFeedUnavailable)
-	}
-	return nil, errors.Join(apodErr, arxivErr)
-}
-
-// fetchNASAPOD retrieves the current Astronomy Picture of the Day.
-//
-// Pre-conditions: f must be non-nil, ctx must be non-nil.
-// Post-conditions: returns zero or one candidate tagged "nasa-apod" with a
-// "NASA APOD: " prefixed title; all errors are secret redacted.
-func (f *Fetcher) fetchNASAPOD(ctx context.Context) ([]RawCandidate, error) {
-	endpoint := fmt.Sprintf("%s/planetary/apod?api_key=%s",
-		strings.TrimRight(f.endpoints.NASABaseURL, "/"),
-		url.QueryEscape(f.nasaAPIKey))
-
-	var payload nasaAPODResponse
-	if err := f.doJSON(ctx, endpoint, &payload); err != nil {
-		return nil, f.redactError(err)
-	}
-	title := cleanText(payload.Title)
-	if title == "" {
-		return nil, nil
-	}
-	summary := cleanText(payload.Explanation)
-	if summary == "" {
-		summary = title
-	}
-	summary = truncateRunes(summary, DefaultMaxSummaryRunes)
-
-	sourceURL := firstNonEmpty(payload.HDURL, payload.URL)
-	if sourceURL == "" {
-		sourceURL = "https://apod.nasa.gov"
-	}
-
-	cand := RawCandidate{
-		Niche:      NicheScience,
-		Title:      "NASA APOD: " + title,
-		Summary:    summary,
-		SourceURL:  sourceURL,
-		SourceName: "nasa-apod",
-	}
-	if t := parseDate(payload.Date, "2006-01-02", time.RFC3339); !t.IsZero() {
-		cand.PublishedAt = t.UTC()
-	}
-	return []RawCandidate{cand}, nil
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.4.7 True crime (CourtListener opinions, optional RSS fallback)
-// ---------------------------------------------------------------------------
-
-// courtListenerResponse models the CourtListener search v4 document.
-//
-// Pre-conditions: decoded from /api/rest/v4/search/ only.
-// Post-conditions: read-only value used to build RawCandidate values.
-type courtListenerResponse struct {
-	Count   int `json:"count"`
-	Results []struct {
-		CaseName    string `json:"caseName"`
-		Snippet     string `json:"snippet"`
-		AbsoluteURL string `json:"absolute_url"`
-		DateFiled   string `json:"dateFiled"`
-		DateArgued  string `json:"dateArgued"`
-		Court       string `json:"court"`
-		Type        string `json:"type"`
-		ClusterID   int64  `json:"cluster_id"`
-	} `json:"results"`
-}
-
-// FetchTrueCrime returns criminal opinion candidates.
-//
-// Pre-conditions: f must be non-nil (ErrInvalidInput otherwise), limit must be
-// >= 0 (ErrInvalidInput otherwise) and ctx must be non-nil.
-// Post-conditions: returns at most limit candidates (default
-// DefaultTrueCrimeFetchLimit) from CourtListener tagged "courtlistener" with
-// HTML-stripped snippets; when CourtListener fails or yields nothing and
-// Endpoints.TrueCrimeFallbackRSSURL is configured, that feed is parsed and
-// tagged "true-crime-rss". Otherwise the primary error is returned.
-func (f *Fetcher) FetchTrueCrime(ctx context.Context, limit int) ([]RawCandidate, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: nil fetcher", ErrInvalidInput)
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultTrueCrimeFetchLimit)
-
-	candidates, primaryErr := f.fetchCourtListener(ctx, limit)
-	if primaryErr == nil && len(candidates) > 0 {
-		return candidates, nil
-	}
-
-	if strings.TrimSpace(f.endpoints.TrueCrimeFallbackRSSURL) != "" {
-		fallback, fallbackErr := f.fetchFeed(ctx, f.endpoints.TrueCrimeFallbackRSSURL, NicheTrueCrime, "true-crime-rss", limit)
-		if fallbackErr == nil && len(fallback) > 0 {
-			return fallback, nil
-		}
-		if primaryErr == nil {
-			primaryErr = fmt.Errorf("%w: courtlistener returned no candidates", ErrFeedUnavailable)
-		}
-		if fallbackErr == nil {
-			fallbackErr = fmt.Errorf("%w: true crime fallback returned no candidates", ErrFeedUnavailable)
-		}
-		return nil, errors.Join(primaryErr, fallbackErr)
-	}
-	return nil, primaryErr
-}
-
-// fetchCourtListener queries notable criminal opinions.
-//
-// Pre-conditions: f must be non-nil, limit > 0, ctx must be non-nil.
-// Post-conditions: returns at most limit candidates tagged "courtlistener"
-// ordered as returned by the API, with cleaned snippets and dates parsed from
-// dateFiled.
-func (f *Fetcher) fetchCourtListener(ctx context.Context, limit int) ([]RawCandidate, error) {
-	endpoint := fmt.Sprintf("%s/api/rest/v4/search/?q=criminal+homicide&type=o",
-		strings.TrimRight(f.endpoints.CourtListenerBaseURL, "/"))
-
-	var payload courtListenerResponse
-	if err := f.doJSON(ctx, endpoint, &payload); err != nil {
-		return nil, err
-	}
-
-	out := make([]RawCandidate, 0, limit)
-	for _, r := range payload.Results {
-		if len(out) >= limit {
-			break
-		}
-		title := cleanText(r.CaseName)
-		if title == "" {
-			title = "Notable Court Opinion"
-		}
-		summary := cleanText(r.Snippet)
-		if summary == "" {
-			summary = title
-		}
-		summary = truncateRunes(summary, DefaultMaxSummaryRunes)
-
-		cand := RawCandidate{
-			Niche:      NicheTrueCrime,
-			Title:      title,
-			Summary:    summary,
-			SourceURL:  joinBaseURL(f.endpoints.CourtListenerBaseURL, r.AbsoluteURL),
-			SourceName: "courtlistener",
-		}
-		if t := parseDate(r.DateFiled, "2006-01-02", time.RFC3339); !t.IsZero() {
-			cand.PublishedAt = t.UTC()
-		}
-		out = append(out, cand)
-	}
-	return out, nil
-}
-
-// ---------------------------------------------------------------------------
-// Section 3.5 Shared RSS 2.0 & Atom 1.0 parser
-// ---------------------------------------------------------------------------
-
-// feedRSS models an RSS 2.0 document.
-//
-// Pre-conditions: decoded from <rss> only.
-// Post-conditions: read-only intermediate representation.
-type feedRSS struct {
-	Channel feedRSSChannel `xml:"channel"`
-}
-
-// feedRSSChannel models an RSS channel.
-//
-// Pre-conditions: decoded from <channel> only.
-// Post-conditions: read-only intermediate representation.
-type feedRSSChannel struct {
-	Title string        `xml:"title"`
-	Items []feedRSSItem `xml:"item"`
-}
-
-// feedRSSItem models an RSS item.
-//
-// Pre-conditions: decoded from <item> only.
-// Post-conditions: read-only intermediate representation.
-type feedRSSItem struct {
-	Title          string `xml:"title"`
-	Link           string `xml:"link"`
-	Description    string `xml:"description"`
-	Content        string `xml:"content"`
-	ContentEncoded string `xml:"encoded"`
-	Author         string `xml:"author"`
-	PubDate        string `xml:"pubDate"`
-	Date           string `xml:"date"`
-	GUID           string `xml:"guid"`
-}
-
-// feedAtom models an Atom 1.0 document.
-//
-// Pre-conditions: decoded from <feed> only.
-// Post-conditions: read-only intermediate representation.
-type feedAtom struct {
-	Title   string          `xml:"title"`
-	Entries []feedAtomEntry `xml:"entry"`
-}
-
-// feedAtomEntry models an Atom entry.
-//
-// Pre-conditions: decoded from <entry> only.
-// Post-conditions: read-only intermediate representation.
-type feedAtomEntry struct {
-	Title     string         `xml:"title"`
-	ID        string         `xml:"id"`
-	Links     []feedAtomLink `xml:"link"`
-	Summary   string         `xml:"summary"`
-	Content   string         `xml:"content"`
-	Author    string         `xml:"author>name"`
-	Published string         `xml:"published"`
-	Updated   string         `xml:"updated"`
-}
-
-// feedAtomLink models an Atom link element.
-//
-// Pre-conditions: decoded from <link> only.
-// Post-conditions: read-only intermediate representation.
-type feedAtomLink struct {
-	Rel  string `xml:"rel,attr"`
-	Href string `xml:"href,attr"`
-	Type string `xml:"type,attr"`
-}
-
-// ParseFeedXML parses an RSS 2.0 or Atom 1.0 document into RawCandidates.
-//
-// Pre-conditions: r must be non-nil (ErrInvalidInput otherwise), niche must be
-// Valid (ErrInvalidNiche otherwise) and limit must be >= 0 (ErrInvalidInput
-// otherwise, 0 selects DefaultFetchLimit).
-// Post-conditions: returns at most limit candidates tagged with niche and
-// sourceName, ordered as in the document, with blank-title entries skipped.
-// Every Summary is HTML-stripped, entity-decoded, whitespace-collapsed and
-// truncated to DefaultMaxSummaryRunes runes, falling back to the Title when
-// empty. Atom links prefer rel="alternate" or an empty rel, then the first
-// non-empty href, then <id>, then fallbackURL. Malformed or unknown-root XML
-// returns a wrapped ErrFeedDecode.
-func ParseFeedXML(r io.Reader, niche Niche, sourceName, fallbackURL string, limit int) ([]RawCandidate, error) {
-	if r == nil {
-		return nil, fmt.Errorf("%w: nil reader", ErrInvalidInput)
-	}
-	if !niche.Valid() {
-		return nil, fmt.Errorf("%w: %q", ErrInvalidNiche, string(niche))
-	}
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be >= 0", ErrInvalidInput)
-	}
-	limit = resolveLimit(limit, DefaultFetchLimit)
-
-	raw, err := io.ReadAll(io.LimitReader(r, DefaultMaxBodyBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrFeedDecode, sanitizeURLString(err.Error()))
-	}
-	if int64(len(raw)) > DefaultMaxBodyBytes {
-		return nil, fmt.Errorf("%w: limit %d bytes", ErrFeedPayloadTooLarge, DefaultMaxBodyBytes)
-	}
-
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return nil, fmt.Errorf("%w: empty payload", ErrFeedDecode)
-	}
-
-	var probe struct {
-		XMLName xml.Name
-	}
-	if err := xml.Unmarshal([]byte(trimmed), &probe); err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrFeedDecode, sanitizeURLString(err.Error()))
-	}
-
-	switch strings.ToLower(probe.XMLName.Local) {
-	case "rss":
-		var doc feedRSS
-		if err := xml.Unmarshal([]byte(trimmed), &doc); err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrFeedDecode, sanitizeURLString(err.Error()))
-		}
-		items := doc.Channel.Items
-		out := make([]RawCandidate, 0, len(items))
-		for _, it := range items {
-			if len(out) >= limit {
-				break
-			}
-			title := cleanText(it.Title)
-			if title == "" {
-				continue
-			}
-			summary := firstNonEmpty(cleanText(it.Description), cleanText(it.ContentEncoded), cleanText(it.Content))
-			sourceURL := firstNonEmpty(it.Link, it.GUID, fallbackURL)
-			out = append(out, buildFeedCandidate(niche, sourceName, title, summary, sourceURL,
-				firstNonEmpty(it.PubDate, it.Date)))
-		}
-		return out, nil
-	case "feed":
-		var doc feedAtom
-		if err := xml.Unmarshal([]byte(trimmed), &doc); err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrFeedDecode, sanitizeURLString(err.Error()))
-		}
-		entries := doc.Entries
-		out := make([]RawCandidate, 0, len(entries))
-		for _, en := range entries {
-			if len(out) >= limit {
-				break
-			}
-			title := cleanText(en.Title)
-			if title == "" {
-				continue
-			}
-			summary := firstNonEmpty(cleanText(en.Summary), cleanText(en.Content))
-			sourceURL := pickAtomLink(en.Links, en.ID, fallbackURL)
-			out = append(out, buildFeedCandidate(niche, sourceName, title, summary, sourceURL,
-				firstNonEmpty(en.Published, en.Updated)))
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("%w: unsupported root element %q", ErrFeedDecode, probe.XMLName.Local)
-	}
-}
-
-// buildFeedCandidate assembles a normalized candidate from feed fields.
-//
-// Pre-conditions: niche must be Valid; title must be non-blank after cleaning.
-// Post-conditions: returns a candidate whose Summary is cleaned, truncated to
-// DefaultMaxSummaryRunes runes and never blank (Title is used when empty) and
-// whose PublishedAt is the first parseable date among dateValue or is zero.
-func buildFeedCandidate(niche Niche, sourceName, title, summary, sourceURL, dateValue string) RawCandidate {
-	if strings.TrimSpace(summary) == "" {
-		summary = title
-	}
-	summary = truncateRunes(cleanText(summary), DefaultMaxSummaryRunes)
-	cand := RawCandidate{
-		Niche:      niche,
-		Title:      title,
-		Summary:    summary,
-		SourceURL:  strings.TrimSpace(sourceURL),
-		SourceName: sourceName,
-	}
-	if t := parseDate(dateValue, feedDateLayouts...); !t.IsZero() {
-		cand.PublishedAt = t.UTC()
-	}
-	return cand
-}
-
-// pickAtomLink resolves the canonical URL of an Atom entry.
-//
-// Pre-conditions: links may be empty; id and fallbackURL may be blank.
-// Post-conditions: prefers a rel="alternate" or empty-rel href, then the first
-// non-empty href, then id, then fallbackURL.
-func pickAtomLink(links []feedAtomLink, id, fallbackURL string) string {
-	for _, l := range links {
-		rel := strings.ToLower(strings.TrimSpace(l.Rel))
-		if (rel == "alternate" || rel == "") && strings.TrimSpace(l.Href) != "" {
-			return strings.TrimSpace(l.Href)
-		}
-	}
-	for _, l := range links {
-		if strings.TrimSpace(l.Href) != "" {
-			return strings.TrimSpace(l.Href)
-		}
-	}
-	return firstNonEmpty(id, fallbackURL)
 }

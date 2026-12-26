@@ -617,3 +617,54 @@ func TestServeWorkerReconcileOrphansOrderingAndLifecycle(t *testing.T) {
 		}
 	})
 }
+
+// TestGPUWorkerLLMPauseMode verifies LLM_PAUSE_MODE loading, validation and
+// wiring through BuildRunner to a no-op PauseLLM/RestoreLLM path.
+func TestGPUWorkerLLMPauseMode(t *testing.T) {
+	t.Run("default auto", func(t *testing.T) {
+		cfg, err := LoadGPUWorkerConfig(lookupFrom(validEnv(t)))
+		if err != nil {
+			t.Fatalf("LoadGPUWorkerConfig error = %v, want nil", err)
+		}
+		if cfg.LLMPauseMode != config.LLMPauseModeAuto {
+			t.Fatalf("LLMPauseMode = %q, want %q", cfg.LLMPauseMode, config.LLMPauseModeAuto)
+		}
+	})
+
+	t.Run("explicit none wired to docker runner", func(t *testing.T) {
+		env := validEnv(t)
+		env["LLM_PAUSE_MODE"] = config.LLMPauseModeNone
+		env["GPU_RUNTIME_DIR"] = t.TempDir()
+		cfg, err := LoadGPUWorkerConfig(lookupFrom(env))
+		if err != nil {
+			t.Fatalf("LoadGPUWorkerConfig(none) error = %v, want nil", err)
+		}
+		if cfg.LLMPauseMode != config.LLMPauseModeNone {
+			t.Fatalf("LLMPauseMode = %q, want %q", cfg.LLMPauseMode, config.LLMPauseModeNone)
+		}
+
+		store, err := s3store.New(cfg.S3)
+		if err != nil {
+			t.Fatalf("s3store.New: %v", err)
+		}
+		runner, err := BuildRunner(cfg, store, nil)
+		if err != nil {
+			t.Fatalf("BuildRunner(none): %v", err)
+		}
+		mode, err := runner.PauseLLM(context.Background())
+		if err != nil || mode != gpuexec.PauseModeNone {
+			t.Fatalf("PauseLLM(none) = (%q, %v), want (%q, nil)", mode, err, gpuexec.PauseModeNone)
+		}
+		if err := runner.RestoreLLM(context.Background(), mode); err != nil {
+			t.Fatalf("RestoreLLM(none) = %v, want nil", err)
+		}
+	})
+
+	t.Run("invalid pause mode rejected", func(t *testing.T) {
+		env := validEnv(t)
+		env["LLM_PAUSE_MODE"] = "bogus"
+		if _, err := LoadGPUWorkerConfig(lookupFrom(env)); !errors.Is(err, ErrGPUWorkerInvalidConfig) {
+			t.Fatalf("LoadGPUWorkerConfig(bogus) err = %v, want ErrGPUWorkerInvalidConfig", err)
+		}
+	})
+}

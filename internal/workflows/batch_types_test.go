@@ -247,13 +247,46 @@ func TestBatchWindow_ScheduleBoundariesAndDST(t *testing.T) {
 			{Slug: "zeta", Enabled: true},
 			{Slug: "alpha", Enabled: false},
 			{Slug: "mike", Enabled: true},
+			{Slug: "delta", Enabled: true},
 		}, TaskQueueCPU)
-		require.Len(t, chDefs, 3)
+		require.Len(t, chDefs, 4)
 		require.Equal(t, ScheduleIDChannelPrefix+"alpha", chDefs[0].ID)
 		require.True(t, chDefs[0].Paused)
 		require.Equal(t, "ProduceShortWorkflow", chDefs[0].WorkflowName)
-		require.Equal(t, ScheduleIDChannelPrefix+"mike", chDefs[1].ID)
-		require.Equal(t, ScheduleIDChannelPrefix+"zeta", chDefs[2].ID)
+		require.Equal(t, time.Duration(0), chDefs[0].Offset)
+		require.Equal(t, 0, chDefs[0].Hour)
+		require.Equal(t, 0, chDefs[0].Minute)
+
+		require.Equal(t, ScheduleIDChannelPrefix+"delta", chDefs[1].ID)
+		require.Equal(t, 20*time.Minute, chDefs[1].Offset)
+		require.Equal(t, 0, chDefs[1].Hour)
+		require.Equal(t, 20, chDefs[1].Minute)
+
+		require.Equal(t, ScheduleIDChannelPrefix+"mike", chDefs[2].ID)
+		require.Equal(t, 40*time.Minute, chDefs[2].Offset)
+		require.Equal(t, 0, chDefs[2].Hour)
+		require.Equal(t, 40, chDefs[2].Minute)
+
+		require.Equal(t, ScheduleIDChannelPrefix+"zeta", chDefs[3].ID)
+		require.Equal(t, 60*time.Minute, chDefs[3].Offset)
+		require.Equal(t, 1, chDefs[3].Hour)
+		require.Equal(t, 0, chDefs[3].Minute)
+	})
+
+	t.Run("channel schedule definitions with video default tier", func(t *testing.T) {
+		chDefs := BuildChannelScheduleDefinitionsWithTier([]db.Channel{
+			{ID: 11, Slug: "history", Enabled: true},
+			{ID: 12, Slug: "tech-news", Enabled: true},
+		}, TaskQueueCPU, VideoModelTier5B)
+		require.Len(t, chDefs, 2)
+		require.Equal(t, time.Duration(0), chDefs[0].Offset)
+		require.Equal(t, 20*time.Minute, chDefs[1].Offset)
+		for _, def := range chDefs {
+			require.Len(t, def.Args, 1)
+			in, ok := def.Args[0].(ProduceShortInput)
+			require.True(t, ok)
+			require.Equal(t, VideoModelTier5B, in.PreferredVideoModelTier)
+		}
 	})
 }
 

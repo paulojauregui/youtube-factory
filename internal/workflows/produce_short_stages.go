@@ -96,7 +96,18 @@ func (r *shortRunner) runDiscoveryAndScript(ctx workflow.Context) error {
 	var scriptOut GenerateScriptOutput
 	scriptIn := GenerateScriptInput{WorkflowID: r.wfID, TopicTitle: r.topic.Title, TopicSummary: r.topic.Summary,
 		Niche: r.in.Channel.Niche, BrandTokens: &bt, Version: 1}
-	if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 10*time.Minute, 0, 3), cpuActs.GenerateScriptActivity, scriptIn).Get(ctx, &scriptOut); err != nil {
+	scriptCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue:           TaskQueueCPU,
+		StartToCloseTimeout: 10 * time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        10 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        2 * time.Minute,
+			MaximumAttempts:        6,
+			NonRetryableErrorTypes: []string{ErrTypeInvalidInput},
+		},
+	})
+	if err := workflow.ExecuteActivity(scriptCtx, cpuActs.GenerateScriptActivity, scriptIn).Get(ctx, &scriptOut); err != nil {
 		return err
 	}
 	r.script = scriptOut.Script

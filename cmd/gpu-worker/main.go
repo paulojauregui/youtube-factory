@@ -65,8 +65,9 @@ var ErrGPUWorkerInvalidConfig = errors.New("gpu-worker: invalid config")
 // host:port pair, TemporalNamespace and TaskQueue are non-empty, S3 is a usable
 // http(s) endpoint with credentials free of CR, LF and NUL, Executor is
 // docker or k8s, AIModelsHostDir is absolute, VLLMBaseURL is an http(s) URL,
-// VLLMServiceName is non-empty, MaxConcurrentActivities is 1 and HealthPort is
-// within 0..65535. Credentials never appear in JSON output.
+// VLLMServiceName is non-empty, LLMPauseMode is "auto" or "none",
+// MaxConcurrentActivities is 1 and HealthPort is within 0..65535. Credentials
+// never appear in JSON output.
 type GPUWorkerConfig struct {
 	TemporalHost            string                 `json:"temporal_host"`
 	TemporalNamespace       string                 `json:"temporal_namespace"`
@@ -77,6 +78,7 @@ type GPUWorkerConfig struct {
 	RuntimeDir              string                 `json:"runtime_dir"`
 	VLLMBaseURL             string                 `json:"vllm_base_url"`
 	VLLMServiceName         string                 `json:"vllm_service_name"`
+	LLMPauseMode            string                 `json:"llm_pause_mode"`
 	MaxConcurrentActivities int                    `json:"max_concurrent_activities"`
 	K8sJobNamespace         string                 `json:"k8s_job_namespace"`
 	K8sVLLMNamespace        string                 `json:"k8s_vllm_namespace"`
@@ -251,6 +253,16 @@ func LoadGPUWorkerConfig(lookup config.LookupFunc) (GPUWorkerConfig, error) {
 		return GPUWorkerConfig{}, fmt.Errorf("%w: VLLM_SERVICE_NAME must not be empty", ErrGPUWorkerInvalidConfig)
 	}
 
+	llmPauseMode := lookupOrDefault(lookup, "LLM_PAUSE_MODE", config.LLMPauseModeAuto)
+	if llmPauseMode == "" {
+		llmPauseMode = config.LLMPauseModeAuto
+	}
+	if llmPauseMode != config.LLMPauseModeAuto && llmPauseMode != config.LLMPauseModeNone {
+		return GPUWorkerConfig{}, fmt.Errorf("%w: LLM_PAUSE_MODE must be %q or %q",
+			ErrGPUWorkerInvalidConfig, config.LLMPauseModeAuto, config.LLMPauseModeNone)
+	}
+	cfg.LLMPauseMode = llmPauseMode
+
 	maxConcurrent, err := lookupIntOrDefault(lookup, "MAX_CONCURRENT_ACTIVITIES", 1)
 	if err != nil {
 		return GPUWorkerConfig{}, fmt.Errorf("%w: MAX_CONCURRENT_ACTIVITIES must be an integer", ErrGPUWorkerInvalidConfig)
@@ -404,6 +416,7 @@ func BuildRunner(cfg GPUWorkerConfig, store gpuexec.ResultStore, k8sFactory K8sC
 			AIModelsHostDir:         cfg.AIModelsHostDir,
 			VLLMBaseURL:             cfg.VLLMBaseURL,
 			VLLMServiceName:         cfg.VLLMServiceName,
+			LLMPauseMode:            cfg.LLMPauseMode,
 			MaxConcurrentActivities: cfg.MaxConcurrentActivities,
 		},
 	}

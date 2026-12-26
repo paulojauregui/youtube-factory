@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/paulojauregui/youtube-factory/internal/config"
@@ -263,12 +264,13 @@ func VerifyCallbackData(data string, secret string) (CallbackPayload, error) {
 	if data == "" || len(data) > MaxCallbackDataBytes {
 		return CallbackPayload{}, fmt.Errorf("%w: len=%d", ErrInvalidCallbackData, len(data))
 	}
-	parts := strings.Split(data, ":")
-	if len(parts) != 3 {
-		return CallbackPayload{}, fmt.Errorf("%w: segments=%d", ErrInvalidCallbackData, len(parts))
+	firstColon := strings.Index(data, ":")
+	lastColon := strings.LastIndex(data, ":")
+	if firstColon <= 0 || lastColon <= firstColon || lastColon == len(data)-1 {
+		return CallbackPayload{}, fmt.Errorf("%w: malformed segments", ErrInvalidCallbackData)
 	}
 
-	header := parts[0]
+	header := data[:firstColon]
 	if len(header) < 3 {
 		return CallbackPayload{}, fmt.Errorf("%w: header=%q", ErrInvalidCallbackData, header)
 	}
@@ -286,12 +288,12 @@ func VerifyCallbackData(data string, secret string) (CallbackPayload, error) {
 		return CallbackPayload{}, fmt.Errorf("%w: version=%q", ErrInvalidCallbackData, versionStr)
 	}
 
-	workflowID := parts[1]
+	workflowID := data[firstColon+1 : lastColon]
 	if !validWorkflowID(workflowID) {
 		return CallbackPayload{}, fmt.Errorf("%w: workflow_id", ErrInvalidCallbackData)
 	}
 
-	sigStr := parts[2]
+	sigStr := data[lastColon+1:]
 	if len(sigStr) != base64.RawURLEncoding.EncodedLen(CallbackSignatureBytes) {
 		return CallbackPayload{}, fmt.Errorf("%w: signature length", ErrInvalidSignature)
 	}
@@ -504,18 +506,21 @@ func gateFromChar(c byte) (Gate, error) {
 	}
 }
 
-// validWorkflowID reports whether id is safe to embed in callback data.
+// validWorkflowID reports whether id is safe to embed in callback data and
+// dashboard review links.
 //
 // Pre-conditions: id is untrusted input.
 // Post-conditions: true only for a non-empty id free of whitespace, ASCII
-// control characters (<0x20 or 0x7f) and ':'.
+// control characters (<0x20 or 0x7f) and Unicode separators. Colons (':') are
+// permitted so Temporal Schedule workflow IDs carrying RFC3339 timestamps are
+// accepted.
 func validWorkflowID(id string) bool {
 	if id == "" {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if c == ':' || c == 0x7f || c < 0x20 || c == ' ' {
+		if c == 0x7f || c < 0x20 || c == ' ' {
 			return false
 		}
 		if utf8.RuneStart(c) && !printableRuneAt(id, i) {
@@ -525,17 +530,18 @@ func validWorkflowID(id string) bool {
 	return true
 }
 
-// printableRuneAt rejects non-space Unicode separators at a rune boundary.
+// printableRuneAt rejects non-space Unicode separators and control runes at a
+// rune boundary.
 //
 // Pre-conditions: s is a UTF-8 string and i starts a rune in s.
-// Post-conditions: false when the rune at i is invalid, a space or a
-// separator.
+// Post-conditions: false when the rune at i is invalid, a space, a control
+// character or a Unicode separator.
 func printableRuneAt(s string, i int) bool {
 	r, size := utf8.DecodeRuneInString(s[i:])
 	if r == utf8.RuneError && size <= 1 {
 		return false
 	}
-	return !strings.ContainsRune(" \t\n\v\f\r\u0085\u00a0", r)
+	return !unicode.IsSpace(r) && !unicode.IsControl(r)
 }
 
 // truncateRunes cuts s to at most n runes on a rune boundary.
