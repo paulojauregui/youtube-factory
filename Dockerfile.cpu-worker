@@ -2,14 +2,14 @@
 #
 # Dockerfile.cpu-worker
 #
-# Build target for the YouTube Factory CPU render worker and its schedule
-# synchroniser companion binary.
+# Build target for the YouTube Factory CPU render worker and its companion
+# CLI binaries (schedule-sync and retention-clean).
 #
 # Pre-conditions:
 #   - Build context is the repository root and contains go.mod, go.sum,
-#     cmd/cpu-worker, cmd/schedule-sync, internal/, config/ and
-#     config/channels.yaml.
-#   - The Go module resolves under Go 1.27 and both cmd/ packages declare
+#     cmd/cpu-worker, cmd/schedule-sync, cmd/retention-clean, internal/,
+#     config/ and config/channels.yaml.
+#   - The Go module resolves under Go 1.27 and all three cmd/ packages declare
 #     func main().
 #   - config/channels.yaml lists exactly the seven OFL font families mirrored
 #     into /app/assets/fonts by this image.
@@ -17,8 +17,9 @@
 #     DejaVu fallback keeps the build green when it cannot.
 #
 # Post-conditions:
-#   - /usr/local/bin/cpu-worker and /usr/local/bin/schedule-sync exist as
-#     static, non-root-owned executables (mode 0755) for $TARGETOS/$TARGETARCH.
+#   - /usr/local/bin/cpu-worker, /usr/local/bin/schedule-sync and
+#     /usr/local/bin/retention-clean exist as static, non-root-owned
+#     executables (mode 0755) for $TARGETOS/$TARGETARCH.
 #   - /app/assets/fonts contains all seven OFL .ttf files and
 #     /usr/share/fonts/truetype/youtube-factory is indexed by fontconfig.
 #   - /app/assets/luts contains seven parseable Adobe 3D .cube LUTs.
@@ -57,6 +58,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/schedule-sync ./cmd/schedule-sync
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/retention-clean ./cmd/retention-clean
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
@@ -180,6 +184,7 @@ RUN set -eu; \
 # Application binaries and configuration.
 COPY --from=builder --chmod=0755 /out/cpu-worker /usr/local/bin/cpu-worker
 COPY --from=builder --chmod=0755 /out/schedule-sync /usr/local/bin/schedule-sync
+COPY --from=builder --chmod=0755 /out/retention-clean /usr/local/bin/retention-clean
 COPY --chmod=0644 config/channels.yaml /app/config/channels.yaml
 
 # Drop privileges: no writable root-owned paths under /app.
