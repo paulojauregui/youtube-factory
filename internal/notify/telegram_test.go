@@ -1223,3 +1223,100 @@ func TestWebhookErrorPathsAndConcurrency(t *testing.T) {
 		}
 	})
 }
+
+// TestScheduledWorkflowIDWithColons verifies Temporal Schedule workflow IDs
+// containing RFC3339 colons across BuildReviewDeepLink, SignCallbackData and
+// VerifyCallbackData, plus malformed callback rejections.
+//
+// Pre-conditions: testWebhookSecret satisfies MinWebhookSecretLen.
+// Post-conditions: colon-bearing workflow IDs escape cleanly in deep links,
+// round-trip through SignCallbackData/VerifyCallbackData when within
+// MaxCallbackDataBytes, and malformed or whitespace-bearing inputs fail with
+// the documented sentinels.
+func TestScheduledWorkflowIDWithColons(t *testing.T) {
+	t.Parallel()
+
+	const fullScheduledID = "produce-short-celebrity-run-2026-12-20T06:00:00Z"
+	link, err := BuildReviewDeepLink(DefaultDashboardBaseURL, fullScheduledID, GateScript)
+	if err != nil {
+		t.Fatalf("BuildReviewDeepLink(scheduled id): %v", err)
+	}
+	if !strings.HasPrefix(link, "https://shorts.paulojauregui.com/review/") || !strings.HasSuffix(link, "?gate=script&src=tg") {
+		t.Fatalf("scheduled deep link = %q, unexpected shape", link)
+	}
+	if !strings.Contains(link, "2026-12-20T06") {
+		t.Fatalf("scheduled deep link = %q, missing timestamp", link)
+	}
+
+	// Overlong colon-bearing ID must fail on length (ErrCallbackTooLong), not
+	// validWorkflowID (ErrInvalidInput).
+	if _, err := SignCallbackData(CallbackPayload{
+		WorkflowID: fullScheduledID, Gate: GateScript, GateVersion: 1, Action: ActionApprove,
+	}, testWebhookSecret); !errors.Is(err, ErrCallbackTooLong) {
+		t.Fatalf("SignCallbackData(overlong scheduled id) err = %v, want ErrCallbackTooLong", err)
+	}
+
+	// Colon-bearing scheduled IDs within MaxCallbackDataBytes round-trip cleanly.
+	for _, wfID := range []string{
+		"short-celeb-2026-12-20T06:00:00Z",
+		"run:2026-12-20T06:00:00Z",
+		"a:b:c:d",
+	} {
+		for _, action := range []CallbackAction{ActionApprove, ActionReject} {
+			for _, gate := range []Gate{GateScript, GateFinal} {
+				want := CallbackPayload{
+					WorkflowID:  wfID,
+					Gate:        gate,
+					GateVersion: 2,
+					Action:      action,
+				}
+				token, err := SignCallbackData(want, testWebhookSecret)
+				if err != nil {
+					t.Fatalf("SignCallbackData(%q/%s/%s): %v", wfID, action, gate, err)
+				}
+				got, err := VerifyCallbackData(token, testWebhookSecret)
+				if err != nil {
+					t.Fatalf("VerifyCallbackData(%q/%s/%s): %v", wfID, action, gate, err)
+				}
+				if got != want {
+					t.Fatalf("round-trip = %+v, want %+v", got, want)
+				}
+			}
+		}
+	}
+
+	// Negative tests: malformed callback strings and forbidden workflow ID runes.
+	for _, badCB := range []string{
+		"",
+		"nocolons",
+		"only:one",
+		":wf:sig",
+		"as1::sig",
+		"as1:wf:",
+		"as1:wf with space:0123456789abcdef",
+		"as1:wf\t:0123456789abcdef",
+		"as1:wf\x7f:0123456789abcdef",
+		"as1:wf\u00a0:0123456789abcdef",
+		"as1:wf\u2028:0123456789abcdef",
+	} {
+		if _, err := VerifyCallbackData(badCB, testWebhookSecret); !errors.Is(err, ErrInvalidCallbackData) {
+			t.Fatalf("VerifyCallbackData(%q) err = %v, want ErrInvalidCallbackData", badCB, err)
+		}
+	}
+
+	for _, badID := range []string{
+		"",
+		"bad space",
+		"bad\ttab",
+		"bad\nline",
+		"bad\x00nul",
+		"bad\x7fdel",
+		"bad\u00a0nbsp",
+		"bad\u2028lsep",
+		"bad\u2029psep",
+	} {
+		if _, err := BuildReviewDeepLink(DefaultDashboardBaseURL, badID, GateScript); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("BuildReviewDeepLink(%q) err = %v, want ErrInvalidInput", badID, err)
+		}
+	}
+}

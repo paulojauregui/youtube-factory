@@ -589,3 +589,68 @@ func TestGPUWindowTimeChecks(t *testing.T) {
 		t.Errorf("IsWithinWindow with a malformed marker = %v, %v, want false and an error", within, err)
 	}
 }
+
+// TestLLMPauseModeAndVideoDefaultTier validates LLM_PAUSE_MODE and
+// VIDEO_DEFAULT_TIER defaults, accepted values and rejection of unknown values.
+func TestLLMPauseModeAndVideoDefaultTier(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := LoadFrom(mapLookup(validEnv()))
+		if err != nil {
+			t.Fatalf("LoadFrom default env error: %v", err)
+		}
+		if cfg.GPUWindow.LLMPauseMode != LLMPauseModeAuto {
+			t.Errorf("LLMPauseMode = %q, want %q", cfg.GPUWindow.LLMPauseMode, LLMPauseModeAuto)
+		}
+		if cfg.GPUWindow.DefaultVideoModelTier != "" {
+			t.Errorf("DefaultVideoModelTier = %q, want empty", cfg.GPUWindow.DefaultVideoModelTier)
+		}
+	})
+
+	for _, mode := range []string{"", LLMPauseModeAuto, LLMPauseModeNone} {
+		t.Run("pause_mode_valid_"+mode, func(t *testing.T) {
+			env := validEnv()
+			env["LLM_PAUSE_MODE"] = mode
+			cfg, err := LoadFrom(mapLookup(env))
+			if err != nil {
+				t.Fatalf("LoadFrom(LLM_PAUSE_MODE=%q) error: %v", mode, err)
+			}
+			if cfg.GPUWindow.LLMPauseMode != mode {
+				t.Errorf("LLMPauseMode = %q, want %q", cfg.GPUWindow.LLMPauseMode, mode)
+			}
+		})
+	}
+
+	for _, bad := range []string{"invalid", "   ", "sleep"} {
+		t.Run("pause_mode_invalid_"+bad, func(t *testing.T) {
+			env := validEnv()
+			env["LLM_PAUSE_MODE"] = bad
+			if _, err := LoadFrom(mapLookup(env)); err == nil || !strings.Contains(err.Error(), "LLM_PAUSE_MODE") {
+				t.Fatalf("LoadFrom(LLM_PAUSE_MODE=%q) err = %v, want LLM_PAUSE_MODE error", bad, err)
+			}
+		})
+	}
+
+	for _, tier := range []string{"", VideoModelTierA14B, VideoModelTier5B, VideoModelTierStock} {
+		t.Run("video_tier_valid_"+tier, func(t *testing.T) {
+			env := validEnv()
+			env["VIDEO_DEFAULT_TIER"] = tier
+			cfg, err := LoadFrom(mapLookup(env))
+			if err != nil {
+				t.Fatalf("LoadFrom(VIDEO_DEFAULT_TIER=%q) error: %v", tier, err)
+			}
+			if cfg.GPUWindow.DefaultVideoModelTier != tier {
+				t.Errorf("DefaultVideoModelTier = %q, want %q", cfg.GPUWindow.DefaultVideoModelTier, tier)
+			}
+		})
+	}
+
+	for _, bad := range []string{"wan2.1", "   ", "unknown"} {
+		t.Run("video_tier_invalid_"+bad, func(t *testing.T) {
+			env := validEnv()
+			env["VIDEO_DEFAULT_TIER"] = bad
+			if _, err := LoadFrom(mapLookup(env)); err == nil || !strings.Contains(err.Error(), "VIDEO_DEFAULT_TIER") {
+				t.Fatalf("LoadFrom(VIDEO_DEFAULT_TIER=%q) err = %v, want VIDEO_DEFAULT_TIER error", bad, err)
+			}
+		})
+	}
+}

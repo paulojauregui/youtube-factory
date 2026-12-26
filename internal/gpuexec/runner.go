@@ -91,17 +91,20 @@ const (
 	// PauseModeAlreadyPaused records that no action was needed because the
 	// service was already suspended when the stage started.
 	PauseModeAlreadyPaused PauseMode = "already_paused"
+	// PauseModeNone records that pausing is disabled because the LLM service
+	// runs co-resident with GPU stages.
+	PauseModeNone PauseMode = "none"
 )
 
 // Valid reports whether m is one of the known pause modes.
 //
 // Pre-conditions: none; m may be any string, including the empty string.
 // Post-conditions: returns true if and only if m equals one of
-// PauseModeSleepL2, PauseModeSystemdStop, PauseModeK8sScaleZero or
-// PauseModeAlreadyPaused. The call has no side effects.
+// PauseModeSleepL2, PauseModeSystemdStop, PauseModeK8sScaleZero,
+// PauseModeAlreadyPaused or PauseModeNone. The call has no side effects.
 func (m PauseMode) Valid() bool {
 	switch m {
-	case PauseModeSleepL2, PauseModeSystemdStop, PauseModeK8sScaleZero, PauseModeAlreadyPaused:
+	case PauseModeSleepL2, PauseModeSystemdStop, PauseModeK8sScaleZero, PauseModeAlreadyPaused, PauseModeNone:
 		return true
 	default:
 		return false

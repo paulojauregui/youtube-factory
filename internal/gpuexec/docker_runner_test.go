@@ -1261,3 +1261,66 @@ func TestDefaultHeartbeatIntervalAndKeepaliveTick(t *testing.T) {
 		t.Fatalf("heartbeat count = %d, want >= 2 within 1.5x interval", got)
 	}
 }
+
+// TestDockerRunnerLLMPauseModeNone verifies that LLM_PAUSE_MODE=none makes
+// PauseLLM and RestoreLLM no-ops returning PauseModeNone without issuing HTTP
+// probes, systemctl commands or lock file writes, and rejects unknown modes.
+func TestDockerRunnerLLMPauseModeNone(t *testing.T) {
+	t.Parallel()
+
+	if !PauseModeNone.Valid() {
+		t.Fatal("PauseModeNone.Valid() = false, want true")
+	}
+
+	httpCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls++
+		http.Error(w, "unexpected http call", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	exec := &fakeCommandExecutor{}
+	runtimeDir := t.TempDir()
+	cfg := DockerRunnerConfig{
+		VLLMBaseURL:     srv.URL,
+		LLMPauseMode:    config.LLMPauseModeNone,
+		AIModelsHostDir: t.TempDir(),
+		RuntimeDir:      runtimeDir,
+		MemInfoPath:     writeTestMemInfo(t, t.TempDir(), 10*1024*1024),
+		S3Endpoint:      "http://127.0.0.1:8333",
+		S3Bucket:        "youtube-factory",
+		S3AccessKey:     testS3AccessKey,
+		S3SecretKey:     testS3SecretKey,
+		ResultStore:     &fakeResultStore{},
+	}
+	runner, err := NewDockerRunner(cfg, WithCommandExecutor(exec), WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("NewDockerRunner(none): %v", err)
+	}
+
+	mode, err := runner.PauseLLM(context.Background())
+	if err != nil {
+		t.Fatalf("PauseLLM(none) err = %v, want nil", err)
+	}
+	if mode != PauseModeNone {
+		t.Fatalf("PauseLLM(none) mode = %q, want %q", mode, PauseModeNone)
+	}
+	if err := runner.RestoreLLM(context.Background(), mode); err != nil {
+		t.Fatalf("RestoreLLM(none) err = %v, want nil", err)
+	}
+	if httpCalls != 0 {
+		t.Fatalf("httpCalls = %d, want 0", httpCalls)
+	}
+	if calls := exec.Calls(); len(calls) != 0 {
+		t.Fatalf("exec calls = %+v, want none", calls)
+	}
+	if _, err := readLockFile(runtimeDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file err = %v, want os.ErrNotExist", err)
+	}
+
+	badCfg := cfg
+	badCfg.LLMPauseMode = "bogus"
+	if _, err := NewDockerRunner(badCfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewDockerRunner(bogus) err = %v, want ErrInvalidConfig", err)
+	}
+}

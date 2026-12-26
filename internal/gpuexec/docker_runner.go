@@ -161,6 +161,7 @@ func exitCodeOf(err error) int {
 type DockerRunnerConfig struct {
 	VLLMBaseURL        string        `json:"vllm_base_url"`
 	VLLMServiceName    string        `json:"vllm_service_name"`
+	LLMPauseMode       string        `json:"llm_pause_mode,omitempty"`
 	AIModelsHostDir    string        `json:"ai_models_host_dir"`
 	RuntimeDir         string        `json:"runtime_dir"`
 	MemInfoPath        string        `json:"meminfo_path"`
@@ -191,6 +192,7 @@ func DockerRunnerConfigFromApp(cfg config.Config, store ResultStore) DockerRunne
 	return DockerRunnerConfig{
 		VLLMBaseURL:     cfg.GPUWindow.VLLMBaseURL,
 		VLLMServiceName: cfg.GPUWindow.VLLMServiceName,
+		LLMPauseMode:    cfg.GPUWindow.LLMPauseMode,
 		AIModelsHostDir: cfg.GPUWindow.AIModelsHostDir,
 		S3Endpoint:      cfg.S3.Endpoint,
 		S3Bucket:        cfg.S3.Bucket,
@@ -355,6 +357,12 @@ func normalizeConfig(cfg *DockerRunnerConfig) error {
 	if err := validateUnitName(cfg.VLLMServiceName); err != nil {
 		return err
 	}
+	switch cfg.LLMPauseMode {
+	case config.LLMPauseModeAuto, config.LLMPauseModeNone:
+	default:
+		return fmt.Errorf("%w: llm_pause_mode must be %q or %q, got %q",
+			ErrInvalidConfig, config.LLMPauseModeAuto, config.LLMPauseModeNone, cfg.LLMPauseMode)
+	}
 
 	if strings.TrimSpace(cfg.S3Bucket) == "" {
 		return fmt.Errorf("%w: s3_bucket is required", ErrInvalidConfig)
@@ -390,6 +398,7 @@ func applyConfigDefaults(cfg *DockerRunnerConfig) {
 	}{
 		{&cfg.VLLMBaseURL, DefaultVLLMBaseURL},
 		{&cfg.VLLMServiceName, DefaultVLLMServiceName},
+		{&cfg.LLMPauseMode, config.LLMPauseModeAuto},
 		{&cfg.AIModelsHostDir, DefaultAIModelsHostDir},
 		{&cfg.RuntimeDir, DefaultRuntimeDir},
 		{&cfg.MemInfoPath, DefaultMemInfoPath},
@@ -721,7 +730,7 @@ func (r *DockerRunner) ReconcileOrphans(ctx context.Context) error {
 		if restoreErr := r.restoreLocked(ctx, state.PauseMode); restoreErr != nil {
 			errs = append(errs, restoreErr)
 		}
-	case state.PauseMode == PauseModeAlreadyPaused:
+	case state.PauseMode == PauseModeAlreadyPaused, state.PauseMode == PauseModeNone:
 		if removeErr := removeLockFile(r.cfg.RuntimeDir); removeErr != nil {
 			errs = append(errs, removeErr)
 		}
@@ -738,9 +747,11 @@ func (r *DockerRunner) ReconcileOrphans(ctx context.Context) error {
 // PauseLLM suspends the always-on LLM service and reports the mode used.
 //
 // Pre-conditions: ctx is non-nil.
-// Post-conditions: on success the service is asleep or stopped, memory is released, and a
-// GPU lock is written; already_paused leaves system state and the lock untouched; failures
-// return an empty mode wrapping ErrInvalidConfig, ErrInsufficientMemory or stop errors.
+// Post-conditions: when LLMPauseMode is "none", returns (PauseModeNone, nil)
+// as a no-op without calling HTTP sleep or systemctl. Otherwise on success the
+// service is asleep or stopped, memory is released, and a GPU lock is written;
+// already_paused leaves system state and the lock untouched; failures return
+// an empty mode wrapping ErrInvalidConfig, ErrInsufficientMemory or stop errors.
 func (r *DockerRunner) PauseLLM(ctx context.Context) (PauseMode, error) {
 	if ctx == nil {
 		return "", fmt.Errorf("%w: nil context", ErrInvalidConfig)
@@ -748,6 +759,10 @@ func (r *DockerRunner) PauseLLM(ctx context.Context) (PauseMode, error) {
 
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
+
+	if r.cfg.LLMPauseMode == config.LLMPauseModeNone {
+		return PauseModeNone, nil
+	}
 
 	status, err := r.postEmpty(ctx, r.cfg.VLLMBaseURL+"/sleep?level=2", r.cfg.ProbeTimeout)
 	if err == nil && status == http.StatusOK {
@@ -1200,9 +1215,14 @@ func (r *DockerRunner) RestoreLLM(ctx context.Context, mode PauseMode) error {
 //
 // Pre-conditions: r.lifecycleMu is held by the caller; ctx is non-nil; mode is one of the
 // supported PauseMode values.
-// Post-conditions: on success the service is serving again and no lock file remains; on
-// failure an ErrLLMRestoreFailed error is returned and the lock file is preserved.
+// Post-conditions: when LLMPauseMode is "none" or mode is PauseModeNone, returns nil as a
+// no-op without invoking HTTP wake_up or systemctl. Otherwise on success the service is
+// serving again and no lock file remains; on failure an ErrLLMRestoreFailed error is
+// returned and the lock file is preserved.
 func (r *DockerRunner) restoreLocked(ctx context.Context, mode PauseMode) error {
+	if r.cfg.LLMPauseMode == config.LLMPauseModeNone || mode == PauseModeNone {
+		return nil
+	}
 	switch mode {
 	case PauseModeAlreadyPaused:
 		if err := removeLockFile(r.cfg.RuntimeDir); err != nil {

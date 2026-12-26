@@ -1711,3 +1711,48 @@ func TestK8sJobRunnerConcurrencyRace(t *testing.T) {
 		t.Error("heartbeats = 0, want at least one heartbeat per RunStage")
 	}
 }
+
+// TestK8sJobRunnerLLMPauseModeNone verifies that LLM_PAUSE_MODE=none turns
+// PauseLLM and RestoreLLM into no-ops returning PauseModeNone and skips
+// deployment scale checks during ReconcileOrphans.
+func TestK8sJobRunnerLLMPauseModeNone(t *testing.T) {
+	t.Parallel()
+
+	client := newTestK8sClient()
+	client.getScaleErr = errors.New("unexpected GetDeploymentScale call in LLM_PAUSE_MODE=none")
+	client.updateScaleErr = errors.New("unexpected UpdateDeploymentScale call in LLM_PAUSE_MODE=none")
+
+	cfg := K8sJobRunnerConfig{
+		VLLMBaseURL:     "http://127.0.0.1:8000",
+		LLMPauseMode:    config.LLMPauseModeNone,
+		AIModelsHostDir: t.TempDir(),
+		S3Endpoint:      "http://127.0.0.1:8333",
+		S3Bucket:        "youtube-factory",
+		Client:          client,
+		ResultStore:     newTestK8sResultStore(nil),
+	}
+	runner, err := NewK8sJobRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewK8sJobRunner(none): %v", err)
+	}
+
+	mode, err := runner.PauseLLM(context.Background())
+	if err != nil {
+		t.Fatalf("PauseLLM(none) err = %v, want nil", err)
+	}
+	if mode != PauseModeNone {
+		t.Fatalf("PauseLLM(none) mode = %q, want %q", mode, PauseModeNone)
+	}
+	if err := runner.RestoreLLM(context.Background(), mode); err != nil {
+		t.Fatalf("RestoreLLM(none) err = %v, want nil", err)
+	}
+	if err := runner.ReconcileOrphans(context.Background()); err != nil {
+		t.Fatalf("ReconcileOrphans(none) err = %v, want nil", err)
+	}
+
+	badCfg := cfg
+	badCfg.LLMPauseMode = "invalid"
+	if _, err := NewK8sJobRunner(badCfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewK8sJobRunner(invalid) err = %v, want ErrInvalidConfig", err)
+	}
+}

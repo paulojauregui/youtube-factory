@@ -72,6 +72,8 @@ const (
 	envAIModelsHostDir       = "AI_MODELS_HOST_DIR"
 	envVLLMBaseURL           = "VLLM_BASE_URL"
 	envVLLMServiceName       = "VLLM_SERVICE_NAME"
+	envLLMPauseMode          = "LLM_PAUSE_MODE"
+	envVideoDefaultTier      = "VIDEO_DEFAULT_TIER"
 	envMaxConcurrentActivits = "MAX_CONCURRENT_ACTIVITIES"
 
 	envPexelsAPIKey  = "PEXELS_API_KEY"
@@ -299,21 +301,48 @@ type VLLMConfig struct {
 	Model string `json:"model"`
 }
 
+// Supported LLM pause mode configuration values for GPUWindowConfig.LLMPauseMode.
+//
+// Pre-conditions: none (compile-time string constants).
+// Post-conditions: LLMPauseModeAuto enables automatic pause/restore around GPU
+// stages; LLMPauseModeNone disables pause/restore for co-resident vLLM hosts.
+const (
+	// LLMPauseModeAuto automatically pauses and restores vLLM around GPU work.
+	LLMPauseModeAuto = "auto"
+	// LLMPauseModeNone skips vLLM pause/restore for co-resident deployments.
+	LLMPauseModeNone = "none"
+)
+
+// Supported default video model tier configuration values for
+// GPUWindowConfig.DefaultVideoModelTier.
+//
+// Pre-conditions: none (compile-time string constants).
+// Post-conditions: values match internal/workflows.VideoModelTier wire strings.
+const (
+	// VideoModelTierA14B selects the Wan 2.2 A14B tier.
+	VideoModelTierA14B = "wan2.2-a14b"
+	// VideoModelTier5B selects the Wan 2.2 TI2V 5B tier.
+	VideoModelTier5B = "wan2.2-ti2v-5b"
+	// VideoModelTierStock selects stock footage fallback without GPU video synthesis.
+	VideoModelTierStock = "stock_fallback"
+)
+
 // GPUWindowConfig bounds the nightly DGX Spark render window in Pacific time
 // and pins the single-concurrency GB10 invariant.
 //
 // Pre-conditions:
 //   - Populated from QUOTA_TIMEZONE, GPU_WINDOW_START_PT,
 //     GPU_WINDOW_CUTOFF_PT, GPU_WINDOW_HARD_END_PT, GPU_WINDOW_MAX_SHORTS,
-//     GPU_EXECUTOR, AI_MODELS_HOST_DIR, VLLM_BASE_URL, VLLM_SERVICE_NAME and
-//     MAX_CONCURRENT_ACTIVITIES.
+//     GPU_EXECUTOR, AI_MODELS_HOST_DIR, VLLM_BASE_URL, VLLM_SERVICE_NAME,
+//     LLM_PAUSE_MODE, VIDEO_DEFAULT_TIER and MAX_CONCURRENT_ACTIVITIES.
 //
 // Post-conditions:
 //   - After Validate, Timezone is a loadable IANA zone, the three HH:MM marks
 //     satisfy start < cutoff <= hardEnd, MaxShortsPerNight is in 1..24,
 //     Executor is docker or k8s, AIModelsHostDir is an absolute path,
-//     VLLMBaseURL is an http(s) URL, VLLMServiceName is non-empty and
-//     MaxConcurrentActivities is exactly 1.
+//     VLLMBaseURL is an http(s) URL, VLLMServiceName is non-empty,
+//     LLMPauseMode is "", "auto" or "none", DefaultVideoModelTier is "" or a
+//     declared VideoModelTier value, and MaxConcurrentActivities is exactly 1.
 type GPUWindowConfig struct {
 	Timezone                string          `json:"timezone"`
 	StartPT                 string          `json:"start_pt"`
@@ -324,6 +353,8 @@ type GPUWindowConfig struct {
 	AIModelsHostDir         string          `json:"ai_models_host_dir"`
 	VLLMBaseURL             string          `json:"vllm_base_url"`
 	VLLMServiceName         string          `json:"vllm_service_name"`
+	LLMPauseMode            string          `json:"llm_pause_mode,omitempty"`
+	DefaultVideoModelTier   string          `json:"default_video_model_tier,omitempty"`
 	MaxConcurrentActivities int             `json:"max_concurrent_activities"`
 }
 
@@ -553,6 +584,8 @@ func LoadFrom(lookup LookupFunc) (*Config, error) {
 		AIModelsHostDir:         lookupString(lookup, envAIModelsHostDir, defaultAIModelsHostDir),
 		VLLMBaseURL:             lookupString(lookup, envVLLMBaseURL, defaultVLLMBaseURL),
 		VLLMServiceName:         lookupString(lookup, envVLLMServiceName, defaultVLLMServiceName),
+		LLMPauseMode:            lookupString(lookup, envLLMPauseMode, LLMPauseModeAuto),
+		DefaultVideoModelTier:   lookupString(lookup, envVideoDefaultTier, ""),
 		MaxConcurrentActivities: concurrent,
 	}
 
@@ -942,6 +975,17 @@ func (w GPUWindowConfig) validate() error {
 	}
 	errs = append(errs, validateServiceURL(w.VLLMBaseURL, envVLLMBaseURL))
 	errs = append(errs, requireTrimmed(w.VLLMServiceName, envVLLMServiceName))
+	switch w.LLMPauseMode {
+	case "", LLMPauseModeAuto, LLMPauseModeNone:
+	default:
+		errs = append(errs, cfgErrf("%s must be %q or %q, got %q", envLLMPauseMode, LLMPauseModeAuto, LLMPauseModeNone, w.LLMPauseMode))
+	}
+	switch w.DefaultVideoModelTier {
+	case "", VideoModelTierA14B, VideoModelTier5B, VideoModelTierStock:
+	default:
+		errs = append(errs, cfgErrf("%s must be one of %q, %q, %q, got %q",
+			envVideoDefaultTier, VideoModelTierA14B, VideoModelTier5B, VideoModelTierStock, w.DefaultVideoModelTier))
+	}
 	if w.MaxConcurrentActivities != 1 {
 		errs = append(errs, cfgErrf("%s must be exactly 1 (single-concurrency GB10 invariant), got %d", envMaxConcurrentActivits, w.MaxConcurrentActivities))
 	}

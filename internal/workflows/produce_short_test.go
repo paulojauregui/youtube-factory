@@ -1185,3 +1185,97 @@ func TestProduceShortWorkflow_RestoresLLMOnPreProdFailure(t *testing.T) {
 	require.Equal(t, 1, pauseCalls)
 	require.Equal(t, 1, restoreCalls)
 }
+
+// updateStateCalls returns a copy of every UpdateRunStateActivity input
+// recorded by the harness in call order.
+func (h *testWorkflowHarness) updateStateCalls() []UpdateRunStateInput {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]UpdateRunStateInput(nil), h.UpdateStateCalls...)
+}
+
+// TestProduceShortWorkflow_PersistsFailedStateOnUnhandledError verifies that an
+// unhandled activity error after the run row has been created persists
+// db.RunStateFailed with a sanitized, bounded error_message via a disconnected
+// context without overwriting the original workflow error, and that failures
+// prior to initial row creation do not emit a stray FAILED update.
+func TestProduceShortWorkflow_PersistsFailedStateOnUnhandledError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("persists sanitized failed state after run created", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		rawErr := "upstream failed at postgres://ytf:supersecret@db:5432/ytf?api_key=leak123 Bearer tok999\ngoroutine 1 [running]:\nmain.boom()"
+		h.Env.OnActivity(h.CPU.GenerateScriptActivity, anyArgs()...).
+			Return(GenerateScriptOutput{}, temporal.NewNonRetryableApplicationError(rawErr, ErrTypeInvalidInput, nil))
+
+		registerDefaultHappyMocks(h)
+
+		h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+		require.True(t, h.Env.IsWorkflowCompleted())
+		err := h.Env.GetWorkflowError()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "upstream failed")
+
+		calls := h.updateStateCalls()
+		require.NotEmpty(t, calls)
+		last := calls[len(calls)-1]
+		require.Equal(t, db.RunStateFailed, last.State)
+		require.False(t, last.CreateIfMissing)
+		require.NotNil(t, last.ErrorMessage)
+		require.NotEmpty(t, *last.ErrorMessage)
+		require.LessOrEqual(t, len([]rune(*last.ErrorMessage)), maxWorkflowErrorMessageRunes)
+		require.NotContains(t, *last.ErrorMessage, "supersecret")
+		require.NotContains(t, *last.ErrorMessage, "leak123")
+		require.NotContains(t, *last.ErrorMessage, "tok999")
+		require.NotContains(t, *last.ErrorMessage, "goroutine 1 [running]")
+	})
+
+	t.Run("does not overwrite original error when failed state sync fails", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		h.Env.OnActivity(h.CPU.UpdateRunStateActivity, anyArgs()...).
+			Return(func(_ context.Context, in UpdateRunStateInput) error {
+				record(h, &h.UpdateStateCalls, in)
+				if in.State == db.RunStateFailed {
+					return temporal.NewNonRetryableApplicationError("db unavailable", ErrTypeInvalidInput, nil)
+				}
+				return nil
+			})
+		h.Env.OnActivity(h.CPU.GenerateScriptActivity, anyArgs()...).
+			Return(GenerateScriptOutput{}, temporal.NewNonRetryableApplicationError("original script boom", ErrTypeInvalidInput, nil))
+
+		registerDefaultHappyMocks(h)
+
+		h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+		require.True(t, h.Env.IsWorkflowCompleted())
+		err := h.Env.GetWorkflowError()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "original script boom")
+		require.NotContains(t, err.Error(), "db unavailable")
+
+		calls := h.updateStateCalls()
+		require.NotEmpty(t, calls)
+		require.Equal(t, db.RunStateFailed, calls[len(calls)-1].State)
+	})
+
+	t.Run("skips failed update if initial create failed", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		h.Env.OnActivity(h.CPU.UpdateRunStateActivity, anyArgs()...).
+			Return(func(_ context.Context, in UpdateRunStateInput) error {
+				record(h, &h.UpdateStateCalls, in)
+				return temporal.NewNonRetryableApplicationError("initial insert failed", ErrTypeInvalidInput, nil)
+			})
+
+		registerDefaultHappyMocks(h)
+
+		h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+		require.True(t, h.Env.IsWorkflowCompleted())
+		require.Error(t, h.Env.GetWorkflowError())
+
+		for _, call := range h.updateStateCalls() {
+			require.NotEqual(t, db.RunStateFailed, call.State)
+		}
+	})
+}

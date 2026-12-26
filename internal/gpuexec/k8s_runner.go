@@ -708,6 +708,7 @@ type K8sJobRunnerConfig struct {
 	VLLMDeploymentName string        `json:"vllm_deployment_name"`
 	VLLMPodSelector    string        `json:"vllm_pod_selector"`
 	VLLMBaseURL        string        `json:"vllm_base_url"`
+	LLMPauseMode       string        `json:"llm_pause_mode,omitempty"`
 	NodeHostname       string        `json:"node_hostname"`
 	AIModelsHostDir    string        `json:"ai_models_host_dir"`
 	S3Endpoint         string        `json:"s3_endpoint"`
@@ -735,6 +736,7 @@ type K8sJobRunnerConfig struct {
 func K8sJobRunnerConfigFromApp(cfg config.Config, client K8sClient, store ResultStore) K8sJobRunnerConfig {
 	return K8sJobRunnerConfig{
 		VLLMBaseURL:     firstNonEmpty(cfg.VLLM.URL, cfg.GPUWindow.VLLMBaseURL),
+		LLMPauseMode:    cfg.GPUWindow.LLMPauseMode,
 		AIModelsHostDir: cfg.GPUWindow.AIModelsHostDir,
 		S3Endpoint:      cfg.S3.Endpoint,
 		S3Bucket:        cfg.S3.Bucket,
@@ -817,6 +819,13 @@ func NewK8sJobRunner(cfg K8sJobRunnerConfig, opts ...K8sJobRunnerOption) (*K8sJo
 	}
 	if strings.TrimSpace(cfg.VLLMBaseURL) == "" {
 		cfg.VLLMBaseURL = DefaultK8sVLLMBaseURL
+	}
+	if cfg.LLMPauseMode == "" {
+		cfg.LLMPauseMode = config.LLMPauseModeAuto
+	}
+	if cfg.LLMPauseMode != config.LLMPauseModeAuto && cfg.LLMPauseMode != config.LLMPauseModeNone {
+		return nil, fmt.Errorf("%w: llm_pause_mode must be %q or %q, got %q",
+			ErrInvalidConfig, config.LLMPauseModeAuto, config.LLMPauseModeNone, cfg.LLMPauseMode)
 	}
 	if strings.TrimSpace(cfg.NodeHostname) == "" {
 		cfg.NodeHostname = DefaultK8sNodeHostname
@@ -970,12 +979,14 @@ func (r *K8sJobRunner) ReconcileOrphans(ctx context.Context) error {
 		}
 	}
 
-	replicas, err := r.cfg.Client.GetDeploymentScale(ctx, r.cfg.VLLMNamespace, r.cfg.VLLMDeploymentName)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("get deployment scale: %w", err))
-	} else if replicas == 0 {
-		if restoreErr := r.restoreLocked(ctx, PauseModeK8sScaleZero); restoreErr != nil {
-			errs = append(errs, restoreErr)
+	if r.cfg.LLMPauseMode != config.LLMPauseModeNone {
+		replicas, err := r.cfg.Client.GetDeploymentScale(ctx, r.cfg.VLLMNamespace, r.cfg.VLLMDeploymentName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("get deployment scale: %w", err))
+		} else if replicas == 0 {
+			if restoreErr := r.restoreLocked(ctx, PauseModeK8sScaleZero); restoreErr != nil {
+				errs = append(errs, restoreErr)
+			}
 		}
 	}
 
@@ -989,15 +1000,20 @@ func (r *K8sJobRunner) ReconcileOrphans(ctx context.Context) error {
 // remain, using only the Kubernetes API and never the HTTP sleep routes.
 // Pre-conditions: ctx must be non-nil, the caller holds no lifecycle lock, and
 // ScaleDownTimeout and PollInterval are validated positive values.
-// Post-conditions: the deployment reports zero replicas with neither running
-// nor terminating pods, or an error reports the shortfall alongside the pause
-// mode that was attempted.
+// Post-conditions: when LLMPauseMode is "none", returns (PauseModeNone, nil)
+// without contacting the Kubernetes API; otherwise the deployment reports zero
+// replicas with neither running nor terminating pods, or an error reports the
+// shortfall alongside the pause mode that was attempted.
 func (r *K8sJobRunner) PauseLLM(ctx context.Context) (PauseMode, error) {
 	if ctx == nil {
 		return "", fmt.Errorf("%w: nil context", ErrInvalidConfig)
 	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
+
+	if r.cfg.LLMPauseMode == config.LLMPauseModeNone {
+		return PauseModeNone, nil
+	}
 
 	replicas, err := r.cfg.Client.GetDeploymentScale(ctx, r.cfg.VLLMNamespace, r.cfg.VLLMDeploymentName)
 	if err != nil {
@@ -1061,10 +1077,14 @@ func (r *K8sJobRunner) RestoreLLM(ctx context.Context, mode PauseMode) error {
 // Contract: restoreLocked performs the unlocked restore work shared by
 // RestoreLLM and ReconcileOrphans.
 // Pre-conditions: the caller holds r.lifecycleMu, ctx is non-nil and mode is
-// either PauseModeAlreadyPaused or PauseModeK8sScaleZero.
-// Post-conditions: already-paused work is a no-op, scaled-down work leaves the
-// deployment at one replica serving requests, and unsupported modes error.
+// PauseModeNone, PauseModeAlreadyPaused or PauseModeK8sScaleZero.
+// Post-conditions: co-resident/none and already-paused work are no-ops,
+// scaled-down work leaves the deployment at one replica serving requests, and
+// unsupported modes error.
 func (r *K8sJobRunner) restoreLocked(ctx context.Context, mode PauseMode) error {
+	if r.cfg.LLMPauseMode == config.LLMPauseModeNone || mode == PauseModeNone {
+		return nil
+	}
 	switch mode {
 	case PauseModeAlreadyPaused:
 		return nil
