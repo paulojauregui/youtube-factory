@@ -16,6 +16,7 @@ import (
 	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/db"
 	"github.com/paulojauregui/youtube-factory/internal/gpuexec"
+	"github.com/paulojauregui/youtube-factory/internal/metrics"
 	"github.com/paulojauregui/youtube-factory/internal/notify"
 	"github.com/paulojauregui/youtube-factory/internal/s3store"
 	"github.com/paulojauregui/youtube-factory/internal/web"
@@ -471,5 +472,79 @@ func TestResolveMediaSigningSecretAndDisabledWebhook(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("POST %s (disabled) status = %d, want 404", TelegramWebhookRoute, rec.Code)
+	}
+}
+
+// TestMetricsRouteExposed verifies GET /metrics serves Prometheus 0.0.4 text
+// output with # HELP and # TYPE lines for every exported metric family while
+// preserving method safety and default fallback behavior.
+//
+// Pre-conditions: none.
+// Post-conditions: GET /metrics returns 200 with Content-Type containing
+// "text/plain; version=0.0.4" and all five metric headers; POST returns 405.
+func TestMetricsRouteExposed(t *testing.T) {
+	reg := metrics.NewRegistry()
+	reg.ObserveStageDuration("video", 42.5)
+	reg.ObserveAlignerWER(0.04)
+	reg.IncDiscoveryError("history", "rss")
+	reg.SetRunsByState("PUBLISHED", 3)
+	reg.SetGPUWorkerUp(true)
+
+	deps := newTestDeps(t, &stubDashboardBackend{}, nil)
+	deps.Metrics = reg
+	router, err := NewRouter(deps)
+	if err != nil {
+		t.Fatalf("NewRouter(with metrics): %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, MetricsRoute, nil)
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", MetricsRoute, rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/plain; version=0.0.4") {
+		t.Fatalf("GET %s Content-Type = %q, want it to contain text/plain; version=0.0.4", MetricsRoute, ct)
+	}
+	body := rec.Body.String()
+	for _, metricName := range []string{
+		metrics.MetricStageDurationSeconds,
+		metrics.MetricAlignerWERRatio,
+		metrics.MetricDiscoveryErrorsTotal,
+		metrics.MetricRunsByState,
+		metrics.MetricGPUWorkerUp,
+	} {
+		if !strings.Contains(body, "# HELP "+metricName+" ") {
+			t.Fatalf("GET %s missing # HELP for %s", MetricsRoute, metricName)
+		}
+		if !strings.Contains(body, "# TYPE "+metricName+" ") {
+			t.Fatalf("GET %s missing # TYPE for %s", MetricsRoute, metricName)
+		}
+	}
+	if !strings.Contains(body, `yt_factory_stage_duration_seconds_count{stage="video"} 1`) {
+		t.Fatalf("GET %s missing recorded stage duration observation", MetricsRoute)
+	}
+	if !strings.Contains(body, "yt_factory_gpu_worker_up 1\n") {
+		t.Fatalf("GET %s missing gpu_worker_up gauge value", MetricsRoute)
+	}
+
+	postRec := httptest.NewRecorder()
+	postReq := httptest.NewRequest(http.MethodPost, MetricsRoute, nil)
+	router.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST %s status = %d, want 405", MetricsRoute, postRec.Code)
+	}
+
+	// Verify nil deps.Metrics still mounts a default registry cleanly.
+	defaultDeps := newTestDeps(t, &stubDashboardBackend{}, nil)
+	defaultRouter, err := NewRouter(defaultDeps)
+	if err != nil {
+		t.Fatalf("NewRouter(default metrics): %v", err)
+	}
+	defRec := httptest.NewRecorder()
+	defaultRouter.ServeHTTP(defRec, httptest.NewRequest(http.MethodGet, MetricsRoute, nil))
+	if defRec.Code != http.StatusOK {
+		t.Fatalf("GET %s (default registry) status = %d, want 200", MetricsRoute, defRec.Code)
 	}
 }
