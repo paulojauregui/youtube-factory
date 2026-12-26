@@ -41,6 +41,7 @@ from yt_video.errors import (
     FORBIDDEN_SPEC_KEYS,
     MAX_FPS,
     MAX_INFERENCE_STEPS,
+    MAX_NUM_FRAMES,
     MIN_FPS,
     MIN_INFERENCE_STEPS,
     MIN_NUM_FRAMES,
@@ -61,6 +62,7 @@ __all__ = [
     "VideoInputs",
     "VideoOutputs",
     "VideoStageSpec",
+    "resolve_num_frames",
     "validate_s3_key",
 ]
 
@@ -95,6 +97,62 @@ def validate_s3_key(value: str, field_name: str = "s3_key") -> str:
     if ".." in stripped.split("/"):
         raise ConfigValidationError(f"{field_name} must not contain '..' segments")
     return stripped
+
+
+def resolve_num_frames(
+    duration_sec: float | None,
+    fps: int = DEFAULT_FPS,
+    explicit_num_frames: int | None = None,
+) -> int:
+    """Resolve a Wan2.2-compatible frame count from an optional clip duration.
+
+    Pre-conditions:
+        - ``fps`` is an integer within ``[MIN_FPS, MAX_FPS]``.
+        - When ``explicit_num_frames`` is provided, it is an integer satisfying
+          ``>= MIN_NUM_FRAMES`` and ``(n - 1) % NUM_FRAMES_MODULUS == 0``.
+        - When ``duration_sec`` is provided (and ``explicit_num_frames`` is
+          ``None``), ``duration_sec`` is a finite strictly positive number.
+    Post-conditions:
+        - If ``explicit_num_frames`` is not ``None``, returns it unchanged.
+        - Else if ``duration_sec`` is ``None``, returns
+          :data:`DEFAULT_NUM_FRAMES`.
+        - Else snaps ``round(duration_sec * fps)`` to the nearest valid
+          ``4*k + 1`` frame count (breaking exact midpoints upward) clamped to
+          ``[MIN_NUM_FRAMES, MAX_NUM_FRAMES]``.
+        - Raises :class:`ConfigValidationError` on invalid arguments.
+    """
+    if isinstance(fps, bool) or not isinstance(fps, int) or not (MIN_FPS <= fps <= MAX_FPS):
+        raise ConfigValidationError(f"fps must be in [{MIN_FPS}, {MAX_FPS}]")
+
+    if explicit_num_frames is not None:
+        if (
+            isinstance(explicit_num_frames, bool)
+            or not isinstance(explicit_num_frames, int)
+            or explicit_num_frames < MIN_NUM_FRAMES
+            or (explicit_num_frames - 1) % NUM_FRAMES_MODULUS != 0
+        ):
+            reason = (
+                f"num_frames must be >= {MIN_NUM_FRAMES} and "
+                f"(n - 1) % {NUM_FRAMES_MODULUS} == 0"
+            )
+            raise ConfigValidationError(reason)
+        return explicit_num_frames
+
+    if duration_sec is None:
+        return DEFAULT_NUM_FRAMES
+
+    if (
+        isinstance(duration_sec, bool)
+        or not isinstance(duration_sec, int | float)
+        or not (math.isfinite(duration_sec) and duration_sec > 0.0)
+    ):
+        raise ConfigValidationError("duration_sec must be a finite positive number")
+
+    raw_frames = round(float(duration_sec) * fps)
+    offset = raw_frames - 1
+    k = (offset + NUM_FRAMES_MODULUS // 2) // NUM_FRAMES_MODULUS
+    snapped = k * NUM_FRAMES_MODULUS + 1
+    return max(MIN_NUM_FRAMES, min(MAX_NUM_FRAMES, snapped))
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -328,6 +386,7 @@ class VideoStageSpec(BaseModel):
     height: int = TARGET_HEIGHT
     num_inference_steps: int = DEFAULT_INFERENCE_STEPS
     num_frames: int = DEFAULT_NUM_FRAMES
+    duration_sec: float | None = Field(default=None, gt=0.0)
     fps: int = DEFAULT_FPS
     guidance_scale: float = DEFAULT_GUIDANCE_SCALE
     seed: int = Field(default=DEFAULT_SEED, ge=0)
@@ -385,6 +444,21 @@ class VideoStageSpec(BaseModel):
             )
             raise ConfigValidationError(reason)
         return value
+
+    @field_validator("duration_sec")
+    @classmethod
+    def _validate_duration_sec(cls, value: float | None) -> float | None:
+        if value is None:
+            return None
+        if not (math.isfinite(value) and value > 0.0):
+            raise ConfigValidationError("duration_sec must be a finite positive number")
+        return value
+
+    @model_validator(mode="after")
+    def _apply_duration_alignment(self) -> VideoStageSpec:
+        if self.duration_sec is not None and "num_frames" not in self.model_fields_set:
+            self.num_frames = resolve_num_frames(self.duration_sec, fps=self.fps)
+        return self
 
     @field_validator("fps")
     @classmethod

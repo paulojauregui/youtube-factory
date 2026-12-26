@@ -82,6 +82,7 @@ from yt_video.errors import (
     FORBIDDEN_SPEC_KEYS,
     MAX_FPS,
     MAX_INFERENCE_STEPS,
+    MAX_NUM_FRAMES,
     MIN_FPS,
     MIN_INFERENCE_STEPS,
     MIN_NUM_FRAMES,
@@ -119,6 +120,7 @@ from yt_video.models import (
     VideoInputs,
     VideoOutputs,
     VideoStageSpec,
+    resolve_num_frames,
     validate_s3_key,
 )
 from yt_video.models import (
@@ -158,6 +160,7 @@ __all__ = [
     "FORBIDDEN_SPEC_KEYS",
     "MAX_FPS",
     "MAX_INFERENCE_STEPS",
+    "MAX_NUM_FRAMES",
     "MIN_FPS",
     "MIN_INFERENCE_STEPS",
     "MIN_NUM_FRAMES",
@@ -189,6 +192,7 @@ __all__ = [
     "prepare_keyframe_image",
     "resolve_hf_cache_dir",
     "resolve_model_tier",
+    "resolve_num_frames",
     "run_from_env",
     "validate_s3_key",
 ]

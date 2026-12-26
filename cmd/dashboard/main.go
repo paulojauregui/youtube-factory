@@ -19,6 +19,7 @@ import (
 
 	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/db"
+	"github.com/paulojauregui/youtube-factory/internal/metrics"
 	"github.com/paulojauregui/youtube-factory/internal/notify"
 	"github.com/paulojauregui/youtube-factory/internal/s3store"
 	"github.com/paulojauregui/youtube-factory/internal/web"
@@ -35,6 +36,8 @@ const (
 	// TelegramWebhookRoute is the path on which Telegram bot updates are
 	// delivered to the dashboard.
 	TelegramWebhookRoute = "/webhooks/telegram"
+	// MetricsRoute is the path on which Prometheus metrics are exposed.
+	MetricsRoute = "/metrics"
 	// defaultReadHeaderTime bounds the time spent reading request headers.
 	defaultReadHeaderTime = 10 * time.Second
 	// defaultReadTime bounds the time spent reading a full request, including
@@ -83,6 +86,9 @@ type DashboardDeps struct {
 	Analytics *web.AnalyticsHandler
 	// Webhook handles Telegram updates posted to TelegramWebhookRoute.
 	Webhook http.Handler
+	// Metrics exposes Prometheus/OpenMetrics instrumentation on MetricsRoute.
+	// Optional: when nil, NewRouter creates an isolated default Registry.
+	Metrics *metrics.Registry
 }
 
 // NewRouter builds the multiplexing handler exposing every dashboard route.
@@ -122,6 +128,12 @@ func NewRouter(deps DashboardDeps) (http.Handler, error) {
 	deps.HealthSSE.RegisterRoutes(mux)
 	deps.Analytics.RegisterRoutes(mux)
 	mux.Handle(TelegramWebhookRoute, web.SecurityHeadersMiddleware(deps.Webhook))
+
+	metricsRegistry := deps.Metrics
+	if metricsRegistry == nil {
+		metricsRegistry = metrics.NewRegistry()
+	}
+	mux.Handle(MetricsRoute, metricsRegistry.Handler())
 
 	return web.SecurityHeadersMiddleware(mux), nil
 }
@@ -328,6 +340,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		HealthSSE: healthSSEH,
 		Analytics: analyticsH,
 		Webhook:   webhookH,
+		Metrics:   metrics.NewRegistry(),
 	})
 	if err != nil {
 		return err
