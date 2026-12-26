@@ -1,9 +1,11 @@
 package workflows
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -599,5 +601,208 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		require.Equal(t, finalSize, *stored.FinalSizeBytes)
 		require.JSONEq(t, string(activeJSON), string(stored.ActiveSceneVersions))
 		require.NotNil(t, stored.ExpiresAt)
+	})
+
+	t.Run("ParseAlignedSceneDurations", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("WordTimingsDocumentWrapper_ValidAndRounding", func(t *testing.T) {
+			t.Parallel()
+			payload := []byte(`{
+				"schema_version": 1,
+				"language": "en",
+				"audio_duration_sec": 12.5,
+				"model": "WAV2VEC2_ASR_BASE_960H",
+				"words": [
+					{"index": 0, "scene_number": 1, "word": "Hello", "start": 0.1234, "end": 0.9, "score": 0.98, "interpolated": false},
+					{"index": 1, "scene_number": 1, "word": "world", "start": 1.1, "end": 3.4569, "score": 0.95, "interpolated": false},
+					{"index": 2, "scene_number": 2, "word": "Second", "start": 4.0, "end": 6.1234, "score": 0.99, "interpolated": false}
+				]
+			}`)
+			got := parseAlignedSceneDurations(payload)
+			require.Equal(t, map[int]float64{
+				1: 3.334,
+				2: 2.123,
+			}, got)
+		})
+
+		t.Run("TopLevelArrayShape", func(t *testing.T) {
+			t.Parallel()
+			payload := []byte(`[
+				{"index": 0, "scene_number": 1, "word": "First", "start": 0.25, "end": 1.0},
+				{"index": 1, "scene_number": 1, "word": "scene", "start": 1.2, "end": 2.75},
+				{"index": 2, "scene_number": 3, "word": "Third", "start": 5.0, "end": 8.425}
+			]`)
+			got := parseAlignedSceneDurations(payload)
+			require.Equal(t, map[int]float64{
+				1: 2.5,
+				3: 3.425,
+			}, got)
+		})
+
+		t.Run("SkipsInvalidNegativeNonFiniteAndZeroSpans", func(t *testing.T) {
+			t.Parallel()
+			payload := []byte(`{
+				"schema_version": 1,
+				"language": "en",
+				"audio_duration_sec": 15.0,
+				"model": "WAV2VEC2",
+				"words": [
+					{"scene_number": 0, "word": "zero-scene", "start": 0.0, "end": 1.0},
+					{"scene_number": -2, "word": "neg-scene", "start": 0.0, "end": 1.0},
+					{"scene_number": 1, "word": "valid-a", "start": 0.5, "end": 1.5},
+					{"scene_number": 1, "word": "bad-neg-span", "start": 5.0, "end": 2.0},
+					{"scene_number": 1, "word": "bad-neg-start", "start": -0.5, "end": 10.0},
+					{"scene_number": 1, "word": "valid-b", "start": 2.0, "end": 4.25},
+					{"scene_number": 2, "word": "zero-span", "start": 3.0, "end": 3.0},
+					{"scene_number": 3, "word": "neg-span", "start": 6.0, "end": 5.5},
+					{"scene_number": 4, "word": "missing-end", "start": 1.0},
+					{"scene_number": 5, "word": "nan-string", "start": "NaN", "end": 2.0},
+					{"scene_number": 6, "word": "overflow-float", "start": 1e500, "end": 2e500},
+					{"scene_number": 7, "word": "overflow-round", "start": 1e308, "end": 1.7e308},
+					{"scene_number": 8, "word": "rounds-to-zero", "start": 1.0, "end": 1.0001}
+				]
+			}`)
+			got := parseAlignedSceneDurations(payload)
+			require.Equal(t, map[int]float64{
+				1: 3.75,
+			}, got)
+		})
+
+		t.Run("MalformedAndEmptyPayloadsReturnNil", func(t *testing.T) {
+			t.Parallel()
+			cases := [][]byte{
+				nil,
+				[]byte(""),
+				[]byte("   "),
+				[]byte("not-json"),
+				[]byte("{}"),
+				[]byte("[]"),
+				[]byte(`{"words": []}`),
+				[]byte(`{"words": [{"scene_number": 1, "start": NaN, "end": 1.0}]}`),
+			}
+			for _, tc := range cases {
+				require.Nil(t, parseAlignedSceneDurations(tc))
+			}
+		})
+	})
+
+	t.Run("AlignSubtitlesActivity_ExtractsSceneDurationsBestEffort", func(t *testing.T) {
+		t.Parallel()
+
+		wfID := "short-tech-news-20261207-abcdef123456"
+		wordTimingsKey, err := s3store.WordTimingsKey(wfID)
+		require.NoError(t, err)
+
+		t.Run("PopulatesSceneDurationsFromSeededWordTimings", func(t *testing.T) {
+			t.Parallel()
+			_, gpuActs, deps := newUnitActivitySet(t, "")
+			deps.runner.Result = gpuexec.StageResult{ExitCode: 0, ModelUsed: "large-v3-turbo+WAV2VEC2"}
+
+			wordTimings := []byte(`{
+				"schema_version": 1,
+				"language": "en",
+				"audio_duration_sec": 10.5,
+				"model": "WAV2VEC2",
+				"words": [
+					{"index": 0, "scene_number": 1, "word": "One", "start": 0.1, "end": 2.4567},
+					{"index": 1, "scene_number": 2, "word": "Two", "start": 2.5, "end": 6.125}
+				]
+			}`)
+			_, putErr := deps.store.PutObject(ctx, wordTimingsKey, bytes.NewReader(wordTimings), "application/json", nil)
+			require.NoError(t, putErr)
+
+			out, actErr := gpuActs.AlignSubtitlesActivity(ctx, AlignSubtitlesInput{
+				WorkflowID:  wfID,
+				Attempt:     1,
+				Version:     1,
+				AudioS3Key:  "runs/" + wfID + "/narration_v1.wav",
+				ScriptS3Key: "runs/" + wfID + "/script_v1.json",
+			})
+			require.NoError(t, actErr)
+			require.Equal(t, wordTimingsKey, out.WordTimingsS3Key)
+			require.Equal(t, map[int]float64{
+				1: 2.357,
+				2: 3.625,
+			}, out.SceneDurationsSec)
+		})
+
+		t.Run("BestEffortMissDoesNotFailActivity", func(t *testing.T) {
+			t.Parallel()
+			_, gpuActs, deps := newUnitActivitySet(t, "")
+			deps.runner.Result = gpuexec.StageResult{ExitCode: 0, ModelUsed: "large-v3-turbo+WAV2VEC2"}
+			deps.store.GetErr = s3store.ErrNotFound
+
+			out, actErr := gpuActs.AlignSubtitlesActivity(ctx, AlignSubtitlesInput{
+				WorkflowID:  wfID,
+				Attempt:     1,
+				Version:     1,
+				AudioS3Key:  "runs/" + wfID + "/narration_v1.wav",
+				ScriptS3Key: "runs/" + wfID + "/script_v1.json",
+			})
+			require.NoError(t, actErr)
+			require.Equal(t, wordTimingsKey, out.WordTimingsS3Key)
+			require.Empty(t, out.SceneDurationsSec)
+		})
+	})
+
+	t.Run("RenderSceneVideoActivity_Float64DurationValidationAndSpec", func(t *testing.T) {
+		t.Parallel()
+
+		wfID := "short-tech-news-20261207-abcdef123456"
+
+		t.Run("ForwardsPositiveFloatDurationAndOmitsZero", func(t *testing.T) {
+			t.Parallel()
+			gpuActs, runner, store := newContractGPUActivities(t)
+			runner.Result = gpuexec.StageResult{ExitCode: 0, ModelUsed: "wan2.2-ti2v-5b"}
+
+			_, err := gpuActs.RenderSceneVideoActivity(ctx, RenderSceneVideoInput{
+				WorkflowID:      wfID,
+				Attempt:         1,
+				SceneNumber:     1,
+				ClipVersion:     1,
+				KeyframeS3Key:   "runs/" + wfID + "/keyframes/scene_01_v1.png",
+				ModelTier:       VideoModelTier5B,
+				DurationSec:     3.425,
+				ForceRegenerate: true,
+			})
+			require.NoError(t, err)
+			spec1 := decodeRecordedSpec(t, store, "runs/"+wfID+"/stages/video_1_spec.json")
+			require.InDelta(t, 3.425, spec1["duration_sec"], 1e-9)
+
+			_, err = gpuActs.RenderSceneVideoActivity(ctx, RenderSceneVideoInput{
+				WorkflowID:      wfID,
+				Attempt:         2,
+				SceneNumber:     1,
+				ClipVersion:     1,
+				KeyframeS3Key:   "runs/" + wfID + "/keyframes/scene_01_v1.png",
+				ModelTier:       VideoModelTier5B,
+				DurationSec:     0,
+				ForceRegenerate: true,
+			})
+			require.NoError(t, err)
+			spec2 := decodeRecordedSpec(t, store, "runs/"+wfID+"/stages/video_2_spec.json")
+			require.NotContains(t, spec2, "duration_sec")
+		})
+
+		t.Run("RejectsNegativeNaNAndInfDurations", func(t *testing.T) {
+			t.Parallel()
+			_, gpuActs, deps := newUnitActivitySet(t, "")
+			badDurations := []float64{-0.001, -5.0, math.NaN(), math.Inf(1), math.Inf(-1)}
+			for _, bad := range badDurations {
+				_, err := gpuActs.RenderSceneVideoActivity(ctx, RenderSceneVideoInput{
+					WorkflowID:      wfID,
+					SceneNumber:     1,
+					ClipVersion:     1,
+					KeyframeS3Key:   "runs/" + wfID + "/keyframes/scene_01_v1.png",
+					ModelTier:       VideoModelTier5B,
+					DurationSec:     bad,
+					ForceRegenerate: true,
+				})
+				require.ErrorIs(t, err, ErrInvalidInput)
+			}
+			runs, _ := deps.runner.calls()
+			require.Equal(t, 0, runs)
+		})
 	})
 }

@@ -23,6 +23,7 @@ package workflows
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/paulojauregui/youtube-factory/internal/config"
@@ -64,7 +65,7 @@ type gpuVideoStageSpec struct {
 	ModelTier       VideoModelTier       `json:"model_tier"`
 	Prompt          string               `json:"prompt"`
 	ForceRegenerate bool                 `json:"force_regenerate"`
-	DurationSec     int                  `json:"duration_sec,omitempty"`
+	DurationSec     float64              `json:"duration_sec,omitempty"`
 	Seed            int64                `json:"seed"`
 	BrandTokens     config.BrandTokens   `json:"brand_tokens"`
 	Inputs          gpuVideoStageInputs  `json:"inputs"`
@@ -77,7 +78,9 @@ type gpuVideoStageSpec struct {
 // ClipVersion must be positive, KeyframeS3Key must reference the active keyframe
 // for that scene, ModelTier must satisfy VideoModelTier.Valid and must not be
 // VideoModelTierStock (stock scenes are satisfied by downloaded footage and never
-// reach the GPU queue); DurationSec should match the scripted scene duration.
+// reach the GPU queue); DurationSec must be non-negative and finite (values <= 0
+// are omitted from the stage specification so the video container uses its
+// default clip length).
 // Post-conditions: the struct carries identifiers, the visual prompt and object
 // keys only, never credentials, so it is safe to expose in the Temporal UI
 // history.
@@ -89,7 +92,7 @@ type RenderSceneVideoInput struct {
 	KeyframeS3Key   string             `json:"keyframe_s3_key"`
 	Prompt          string             `json:"prompt,omitempty"`
 	ModelTier       VideoModelTier     `json:"model_tier"`
-	DurationSec     int                `json:"duration_sec,omitempty"`
+	DurationSec     float64            `json:"duration_sec,omitempty"`
 	ForceRegenerate bool               `json:"force_regenerate,omitempty"`
 	BrandTokens     config.BrandTokens `json:"brand_tokens,omitempty"`
 	Seed            int64              `json:"seed,omitempty"`
@@ -121,20 +124,22 @@ type RenderSceneVideoOutput struct {
 // already stored clip so a retried activity never burns GPU time twice.
 //
 // Pre-conditions: a.runner and a.store must be configured; in.WorkflowID must be
-// non-empty; in.SceneNumber must be positive; in.Attempt <= 0 selects attempt 1 and
-// in.ClipVersion <= 0 selects version 1. When no reusable checkpoint exists,
-// in.KeyframeS3Key must be non-empty and in.ModelTier must be a generated video
-// tier (VideoModelTierA14B or VideoModelTier5B).
+// non-empty; in.SceneNumber must be positive; in.DurationSec must be non-negative
+// and finite; in.Attempt <= 0 selects attempt 1 and in.ClipVersion <= 0 selects
+// version 1. When no reusable checkpoint exists, in.KeyframeS3Key must be
+// non-empty and in.ModelTier must be a generated video tier (VideoModelTierA14B
+// or VideoModelTier5B).
 // Post-conditions: when in.ForceRegenerate is false and HeadObject reports the
 // target clip with a non-empty SHA256, the activity returns that checkpoint with
 // ReusedCheckpoint true and never invokes Runner.RunStage; otherwise the stage
 // specification is stored under s3store.StageSpecKey(in.WorkflowID, "video",
-// attempt), the container writes the clip under s3store.ClipKey and the output
-// reports the stored checksum when the object store exposes one. On failure
-// returns the zero output plus a non-retryable application error classified by
-// classifyGPUStageError, ErrInvalidInput for an unusable request, or a wrapped
-// retryable error for transient infrastructure faults. The stage specification
-// never carries credentials.
+// attempt) (omitting duration_sec when in.DurationSec <= 0), the container writes
+// the clip under s3store.ClipKey and the output reports the stored checksum when
+// the object store exposes one. On failure returns the zero output plus a
+// non-retryable application error classified by classifyGPUStageError,
+// ErrInvalidInput for an unusable request, or a wrapped retryable error for
+// transient infrastructure faults. The stage specification never carries
+// credentials.
 func (a *GPUActivities) RenderSceneVideoActivity(ctx context.Context, in RenderSceneVideoInput) (RenderSceneVideoOutput, error) {
 	if err := requireDependency(a.runner, "GPUActivitiesConfig.Runner"); err != nil {
 		return RenderSceneVideoOutput{}, err
@@ -147,6 +152,9 @@ func (a *GPUActivities) RenderSceneVideoActivity(ctx context.Context, in RenderS
 	}
 	if in.SceneNumber <= 0 {
 		return RenderSceneVideoOutput{}, fmt.Errorf("%w: RenderSceneVideoInput.SceneNumber must be positive", ErrInvalidInput)
+	}
+	if math.IsNaN(in.DurationSec) || math.IsInf(in.DurationSec, 0) || in.DurationSec < 0 {
+		return RenderSceneVideoOutput{}, fmt.Errorf("%w: RenderSceneVideoInput.DurationSec must be non-negative and finite", ErrInvalidInput)
 	}
 	clipVersion := gpuVersionOrDefault(in.ClipVersion)
 	attempt := gpuAttemptOrDefault(in.Attempt)
@@ -189,6 +197,11 @@ func (a *GPUActivities) RenderSceneVideoActivity(ctx context.Context, in RenderS
 		return RenderSceneVideoOutput{}, fmt.Errorf("%w: video stage result key for %q: %s", ErrInvalidInput, in.WorkflowID, err)
 	}
 
+	durationSec := in.DurationSec
+	if durationSec <= 0 {
+		durationSec = 0
+	}
+
 	spec := gpuVideoStageSpec{
 		RunID:           in.WorkflowID,
 		Stage:           gpuStageVideo,
@@ -198,7 +211,7 @@ func (a *GPUActivities) RenderSceneVideoActivity(ctx context.Context, in RenderS
 		ModelTier:       in.ModelTier,
 		Prompt:          in.Prompt,
 		ForceRegenerate: in.ForceRegenerate,
-		DurationSec:     in.DurationSec,
+		DurationSec:     durationSec,
 		Seed:            in.Seed,
 		BrandTokens:     in.BrandTokens,
 		Inputs:          gpuVideoStageInputs{KeyframeS3Key: in.KeyframeS3Key},

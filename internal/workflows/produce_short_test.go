@@ -1279,3 +1279,79 @@ func TestProduceShortWorkflow_PersistsFailedStateOnUnhandledError(t *testing.T) 
 		}
 	})
 }
+
+// TestProduceShortWorkflow_WhisperXAlignedVideoDurations verifies that
+// ProduceShortWorkflow forwards WhisperX-aligned per-scene float64 durations
+// from AlignSubtitlesActivity into RenderSceneVideoActivity and falls back to
+// float64(sc.DurationSec) whenever a scene's aligned duration is absent or
+// non-positive.
+//
+// Pre-conditions: newTestScript yields 5 scenes each with scripted DurationSec 6.
+// Post-conditions: scenes present in AlignSubtitlesOutput.SceneDurationsSec with
+// positive values render with their exact float64 aligned durations, while absent
+// or non-positive scenes fall back to 6.0.
+func TestProduceShortWorkflow_WhisperXAlignedVideoDurations(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uses aligned float64 durations and falls back per missing scene", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		h.Env.OnActivity(h.GPU.AlignSubtitlesActivity, anyArgs()...).
+			Return(AlignSubtitlesOutput{
+				WordTimingsS3Key: "runs/wf/word_timings.json",
+				WERReportS3Key:   "runs/wf/wer_report.json",
+				SubtitlesS3Key:   "runs/wf/subtitles_v1.ass",
+				SceneDurationsSec: map[int]float64{
+					1: 3.425,
+					2: 5.875,
+					4: 7.125,
+					5: 0,
+				},
+			}, nil)
+		registerDefaultHappyMocks(h)
+
+		h.Env.RegisterDelayedCallback(func() {
+			h.Env.SignalWorkflow(SignalReadyForVideoWindow, ReadyForVideoWindowSignalPayload{
+				BatchWorkflowID: "batch-1", DispatchedAt: h.Env.Now(),
+			})
+		}, 1*time.Minute)
+
+		h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+		require.True(t, h.Env.IsWorkflowCompleted())
+		require.NoError(t, h.Env.GetWorkflowError())
+
+		require.Len(t, h.RenderCalls, 5)
+		gotDurations := make(map[int]float64, len(h.RenderCalls))
+		for _, call := range h.RenderCalls {
+			gotDurations[call.SceneNumber] = call.DurationSec
+		}
+		require.Equal(t, map[int]float64{
+			1: 3.425,
+			2: 5.875,
+			3: 6.0,
+			4: 7.125,
+			5: 6.0,
+		}, gotDurations)
+	})
+
+	t.Run("falls back to scripted DurationSec when aligner omits SceneDurationsSec", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		registerDefaultHappyMocks(h)
+
+		h.Env.RegisterDelayedCallback(func() {
+			h.Env.SignalWorkflow(SignalReadyForVideoWindow, ReadyForVideoWindowSignalPayload{
+				BatchWorkflowID: "batch-1", DispatchedAt: h.Env.Now(),
+			})
+		}, 1*time.Minute)
+
+		h.Env.ExecuteWorkflow(ProduceShortWorkflow, newTestInput(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive))
+		require.True(t, h.Env.IsWorkflowCompleted())
+		require.NoError(t, h.Env.GetWorkflowError())
+
+		require.Len(t, h.RenderCalls, 5)
+		for _, call := range h.RenderCalls {
+			require.Equal(t, 6.0, call.DurationSec, "scene %d should fall back to scripted duration", call.SceneNumber)
+		}
+	})
+}

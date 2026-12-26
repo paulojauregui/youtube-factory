@@ -189,33 +189,34 @@ var (
 // Pre-conditions: built exclusively by newShortRunner; callers mutate it only from the deterministic workflow body, never from a query or signal handler.
 // Post-conditions: every persisted artefact reference lives here exactly once, so snapshot and output stay consistent with the runs row written by syncState, and the struct never carries credentials or artefact bytes.
 type shortRunner struct {
-	in                 ProduceShortInput
-	wfID               string
-	state              db.RunState
-	persistedState     db.RunState
-	runCreated         bool
-	gateVersion        int
-	topic              db.Topic
-	script             script.ShortScript
-	scriptKey          string
-	narrationKey       string
-	sentenceTimingsKey string
-	wordTimingsKey     string
-	subtitlesKey       string
-	thumbnailKey       string
-	contactSheetKey    string
-	bgmKey             string
-	finalKey           string
-	finalSizeBytes     int64
-	ytVideoID          string
-	provenance         string
-	finalVersion       int
-	subtitlesVersion   int
-	expiresAt          *time.Time
-	quotaDeferredUntil *time.Time
-	scenes             map[int]SceneArtifactState
-	pendingGPUScenes   []int
-	degradedNotes      []string
+	in                    ProduceShortInput
+	wfID                  string
+	state                 db.RunState
+	persistedState        db.RunState
+	runCreated            bool
+	gateVersion           int
+	topic                 db.Topic
+	script                script.ShortScript
+	scriptKey             string
+	narrationKey          string
+	sentenceTimingsKey    string
+	wordTimingsKey        string
+	subtitlesKey          string
+	thumbnailKey          string
+	contactSheetKey       string
+	bgmKey                string
+	finalKey              string
+	finalSizeBytes        int64
+	ytVideoID             string
+	provenance            string
+	finalVersion          int
+	subtitlesVersion      int
+	expiresAt             *time.Time
+	quotaDeferredUntil    *time.Time
+	scenes                map[int]SceneArtifactState
+	alignedSceneDurations map[int]float64
+	pendingGPUScenes      []int
+	degradedNotes         []string
 }
 
 // newShortRunner builds the run-scoped state container for one execution.

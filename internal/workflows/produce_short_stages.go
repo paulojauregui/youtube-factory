@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -132,13 +133,6 @@ func (r *shortRunner) runDiscoveryAndScript(ctx workflow.Context) error {
 	return nil
 }
 
-// runPreProd synthesizes the narration, aligns subtitles with word timings and
-// renders every scene keyframe plus the shared thumbnail.
-//
-// Pre-conditions: runDiscoveryAndScript completed so r.script and r.scriptKey are set.
-// Post-conditions: r.narrationKey, r.sentenceTimingsKey, r.wordTimingsKey,
-// r.subtitlesKey and r.thumbnailKey are set, every scene stores version 1 keyframes,
-// or an application error is returned.
 // withPausedLLM suspends the resident vLLM server before running fn on happy
 // and guarantees a disconnected RestoreLLMActivity cleanup on every exit path.
 //
@@ -189,6 +183,14 @@ func (r *shortRunner) withPausedLLM(ctx workflow.Context, fn func(workflow.Conte
 	return fn(ctx)
 }
 
+// runPreProd synthesizes the narration, aligns subtitles with word timings and
+// renders every scene keyframe plus the shared thumbnail.
+//
+// Pre-conditions: runDiscoveryAndScript completed so r.script and r.scriptKey are set.
+// Post-conditions: r.narrationKey, r.sentenceTimingsKey, r.wordTimingsKey,
+// r.subtitlesKey, r.alignedSceneDurations (when reported by the aligner) and
+// r.thumbnailKey are set, every scene stores version 1 keyframes, or an
+// application error is returned.
 func (r *shortRunner) runPreProd(ctx workflow.Context) error {
 	if err := r.syncState(ctx, db.RunStatePreProd, false, nil, nil); err != nil {
 		return err
@@ -215,6 +217,12 @@ func (r *shortRunner) runPreProd(ctx workflow.Context) error {
 		r.wordTimingsKey = subOut.WordTimingsS3Key
 		r.subtitlesKey = subOut.SubtitlesS3Key
 		r.subtitlesVersion = 1
+		if len(subOut.SceneDurationsSec) > 0 {
+			r.alignedSceneDurations = make(map[int]float64, len(subOut.SceneDurationsSec))
+			for sceneNum, dur := range subOut.SceneDurationsSec {
+				r.alignedSceneDurations[sceneNum] = dur
+			}
+		}
 
 		sceneNums := r.orderedSceneNumbers()
 		sceneVers := make(map[int]int, len(sceneNums))
@@ -309,7 +317,10 @@ func (r *shortRunner) awaitVideoWindow(ctx workflow.Context) (bool, error) {
 // Pre-conditions: sceneNum exists in r.scenes and carries a keyframe key unless
 // PreferredVideoModelTier is VideoModelTierStock.
 // Post-conditions: the scene stores the rendered clip key, version, source tier and
-// hash; an unrecoverable tier chain returns an error unless a stock key exists.
+// hash; RenderSceneVideoActivity receives the WhisperX-aligned spoken duration
+// from r.alignedSceneDurations when positive and finite, falling back to
+// float64(sc.DurationSec); an unrecoverable tier chain returns an error unless a
+// stock key exists.
 func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum int, forceRegen bool, promptOverride string) error {
 	st, ok := r.scenes[sceneNum]
 	if !ok {
@@ -350,10 +361,15 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 		return nil
 	}
 
+	durationSec := r.alignedSceneDurations[sceneNum]
+	if math.IsNaN(durationSec) || math.IsInf(durationSec, 0) || durationSec <= 0 {
+		durationSec = float64(sc.DurationSec)
+	}
+
 	tryTier := func(tier VideoModelTier, attempt int) (RenderSceneVideoOutput, error) {
 		var out RenderSceneVideoOutput
 		in := RenderSceneVideoInput{WorkflowID: r.wfID, Attempt: attempt, SceneNumber: sceneNum, ClipVersion: clipVer,
-			KeyframeS3Key: st.KeyframeS3Key, Prompt: prompt, ModelTier: tier, DurationSec: sc.DurationSec,
+			KeyframeS3Key: st.KeyframeS3Key, Prompt: prompt, ModelTier: tier, DurationSec: durationSec,
 			ForceRegenerate: forceRegen, BrandTokens: r.in.Channel.BrandTokens}
 		err := workflow.ExecuteActivity(r.gpuCtx(ctx, 15*time.Minute, 90*time.Second, 2,
 			ErrTypeGPUOOM, ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.RenderSceneVideoActivity, in).Get(ctx, &out)

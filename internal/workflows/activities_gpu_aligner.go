@@ -19,14 +19,35 @@
 package workflows
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"strings"
 
 	"github.com/paulojauregui/youtube-factory/internal/config"
 	"github.com/paulojauregui/youtube-factory/internal/gpuexec"
 	"github.com/paulojauregui/youtube-factory/internal/s3store"
 )
+
+const maxAlignedWordTimingsBytes = 16 << 20
+
+type alignedWordTiming struct {
+	SceneNumber int      `json:"scene_number"`
+	Start       *float64 `json:"start"`
+	End         *float64 `json:"end"`
+}
+
+type alignedWordTimingsDoc struct {
+	Words []json.RawMessage `json:"words"`
+}
+
+type sceneTimeBounds struct {
+	minStart float64
+	maxEnd   float64
+}
 
 // gpuAlignerStageInputs is the inputs block of the aligner stage specification.
 //
@@ -93,13 +114,106 @@ type AlignSubtitlesInput struct {
 // Pre-conditions: the activity only returns this value after the container exited
 // successfully, so every key references a stored object.
 // Post-conditions: the keys match the ones declared in the stage specification
-// (or the runner-reported overrides when present) and ModelUsed reports the
-// alignment model actually loaded; no bytes are inlined in the payload.
+// (or the runner-reported overrides when present), ModelUsed reports the
+// alignment model actually loaded, and SceneDurationsSec holds best-effort
+// per-scene spoken durations in seconds rounded to 3 decimal places when
+// word_timings.json was readable and contained valid spans; no raw bytes are
+// inlined in the payload.
 type AlignSubtitlesOutput struct {
-	WordTimingsS3Key string `json:"word_timings_s3_key"`
-	WERReportS3Key   string `json:"wer_report_s3_key"`
-	SubtitlesS3Key   string `json:"subtitles_s3_key"`
-	ModelUsed        string `json:"model_used,omitempty"`
+	WordTimingsS3Key  string          `json:"word_timings_s3_key"`
+	WERReportS3Key    string          `json:"wer_report_s3_key"`
+	SubtitlesS3Key    string          `json:"subtitles_s3_key"`
+	ModelUsed         string          `json:"model_used,omitempty"`
+	SceneDurationsSec map[int]float64 `json:"scene_durations_sec,omitempty"`
+}
+
+// parseAlignedSceneDurations extracts per-scene spoken durations from a
+// word_timings.json payload written by the aligner stage.
+//
+// Pre-conditions: data may be nil, empty, malformed, a JSON object carrying a
+// "words" array (the canonical yt_aligner WordTimingsDocument schema), or a
+// top-level JSON array of word timing objects with scene_number, start and end
+// fields.
+// Post-conditions: returns a map of positive scene_number to max(end)-min(start)
+// rounded to 3 decimal places across all valid words in that scene, skipping any
+// entry with a non-positive scene number, missing/non-finite timestamps,
+// negative start, or non-positive span. Returns nil when data cannot be decoded
+// or yields no valid positive scene durations. The call is pure and performs no
+// I/O.
+func parseAlignedSceneDurations(data []byte) map[int]float64 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	var rawWords []json.RawMessage
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &rawWords); err != nil {
+			return nil
+		}
+	case '{':
+		var doc alignedWordTimingsDoc
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return nil
+		}
+		rawWords = doc.Words
+	default:
+		return nil
+	}
+	if len(rawWords) == 0 {
+		return nil
+	}
+
+	bounds := make(map[int]sceneTimeBounds)
+	for _, raw := range rawWords {
+		var w alignedWordTiming
+		if err := json.Unmarshal(raw, &w); err != nil {
+			continue
+		}
+		if w.SceneNumber <= 0 || w.Start == nil || w.End == nil {
+			continue
+		}
+		start, end := *w.Start, *w.End
+		if math.IsNaN(start) || math.IsInf(start, 0) || math.IsNaN(end) || math.IsInf(end, 0) {
+			continue
+		}
+		if start < 0 || end <= start {
+			continue
+		}
+		b, ok := bounds[w.SceneNumber]
+		if !ok {
+			bounds[w.SceneNumber] = sceneTimeBounds{minStart: start, maxEnd: end}
+			continue
+		}
+		if start < b.minStart {
+			b.minStart = start
+		}
+		if end > b.maxEnd {
+			b.maxEnd = end
+		}
+		bounds[w.SceneNumber] = b
+	}
+	if len(bounds) == 0 {
+		return nil
+	}
+
+	durations := make(map[int]float64, len(bounds))
+	for sceneNum, b := range bounds {
+		span := b.maxEnd - b.minStart
+		if math.IsNaN(span) || math.IsInf(span, 0) || span <= 0 {
+			continue
+		}
+		rounded := math.Round(span*1000) / 1000
+		if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded <= 0 {
+			continue
+		}
+		durations[sceneNum] = rounded
+	}
+	if len(durations) == 0 {
+		return nil
+	}
+	return durations
 }
 
 // AlignSubtitlesActivity produces word timings, a WER report and ASS subtitles for
@@ -112,7 +226,9 @@ type AlignSubtitlesOutput struct {
 // s3store.StageSpecKey(in.WorkflowID, "aligner", attempt), the container has
 // written the word timings, WER report and ASS subtitles under the declared keys,
 // and the returned keys are those declared keys (or runner-reported overrides)
-// together with the model used. On failure returns the zero output plus a
+// together with the model used and best-effort per-scene spoken durations read
+// from WordTimingsS3Key (leaving SceneDurationsSec empty if absent or unreadable
+// without failing the activity). On failure returns the zero output plus a
 // non-retryable application error classified by classifyGPUStageError, or a
 // wrapped retryable error for transient infrastructure faults. The stage
 // specification never carries credentials.
@@ -181,10 +297,22 @@ func (a *GPUActivities) AlignSubtitlesActivity(ctx context.Context, in AlignSubt
 	if err != nil {
 		return AlignSubtitlesOutput{}, err
 	}
-	return AlignSubtitlesOutput{
+	out := AlignSubtitlesOutput{
 		WordTimingsS3Key: gpuOutputKey(res, gpuOutputWordTimings, wordTimingsKey),
 		WERReportS3Key:   gpuOutputKey(res, gpuOutputWERReport, werKey),
 		SubtitlesS3Key:   gpuOutputKey(res, gpuOutputSubtitlesASS, subtitlesKey),
 		ModelUsed:        res.ModelUsed,
-	}, nil
+	}
+	if out.WordTimingsS3Key != "" && a.store != nil {
+		if rc, _, readErr := a.store.GetObject(ctx, out.WordTimingsS3Key); readErr == nil && rc != nil {
+			raw, ioErr := io.ReadAll(io.LimitReader(rc, maxAlignedWordTimingsBytes))
+			_ = rc.Close()
+			if ioErr == nil {
+				if durations := parseAlignedSceneDurations(raw); len(durations) > 0 {
+					out.SceneDurationsSec = durations
+				}
+			}
+		}
+	}
+	return out, nil
 }
