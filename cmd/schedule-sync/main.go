@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,6 +25,10 @@ import (
 const (
 	// shutdownGrace bounds how long a shutdown signal waits for in-flight work.
 	shutdownGrace = 2 * time.Minute
+
+	// envSchedulesForceState controls whether existing schedules have their
+	// Paused and Note fields overwritten by declarative defaults on update.
+	envSchedulesForceState = "SCHEDULES_FORCE_STATE"
 )
 
 // channelSyncStore is the persistence surface required by this command.
@@ -83,6 +89,28 @@ func main() {
 	}
 }
 
+// parseForceState reads SCHEDULES_FORCE_STATE from lookup.
+//
+// Pre-conditions: lookup must not be nil.
+//
+// Post-conditions: returns (false, nil) when the variable is unset or blank;
+// returns the parsed boolean when set to a valid strconv.ParseBool value;
+// returns an error naming SCHEDULES_FORCE_STATE when malformed.
+func parseForceState(lookup func(string) (string, bool)) (bool, error) {
+	if lookup == nil {
+		return false, errors.New("schedule-sync: nil env lookup")
+	}
+	raw, ok := lookup(envSchedulesForceState)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return false, nil
+	}
+	val, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("schedule-sync: %s must be a boolean, got %q", envSchedulesForceState, strings.TrimSpace(raw))
+	}
+	return val, nil
+}
+
 // run wires the real dependencies and performs a full sync.
 //
 // Pre-conditions: logger must not be nil.
@@ -92,6 +120,11 @@ func main() {
 func run(ctx context.Context, logger *slog.Logger) error {
 	if logger == nil {
 		return errors.New("schedule-sync: logger is nil")
+	}
+
+	forceState, err := parseForceState(os.LookupEnv)
+	if err != nil {
+		return err
 	}
 
 	cfg, err := config.Load()
@@ -114,7 +147,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	}
 	defer tc.Close()
 
-	summary, err := syncAll(ctx, cfg, store, tc.ScheduleClient())
+	summary, err := syncAll(ctx, cfg, store, tc.ScheduleClient(), forceState)
 	if err != nil {
 		return err
 	}
@@ -124,6 +157,7 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		slog.Int("channels_synced", summary.ChannelsSynced),
 		slog.Int("schedules_created", summary.SchedulesCreated),
 		slog.Int("schedules_updated", summary.SchedulesUpdated),
+		slog.Bool("force_state", forceState),
 	)
 
 	return nil
@@ -135,10 +169,12 @@ func run(ctx context.Context, logger *slog.Logger) error {
 // Pre-conditions: cfg, store, and sc must be non-nil; ctx must not be nil.
 //
 // Post-conditions: on success every configured channel exists in the store
-// and every definition exists in Temporal with the current spec, action,
-// pause state, and note. On failure a partially applied run is reported via
+// and every definition exists in Temporal with the current spec and action.
+// Newly created schedules receive def.Paused and def.Note; existing schedules
+// preserve their live Paused and Note unless forceState is true or the live
+// schedule state is nil. On failure a partially applied run is reported via
 // an error and the returned summary is unusable.
-func syncAll(ctx context.Context, cfg *config.Config, store channelSyncStore, sc temporalScheduleClient) (syncSummary, error) {
+func syncAll(ctx context.Context, cfg *config.Config, store channelSyncStore, sc temporalScheduleClient, forceState bool) (syncSummary, error) {
 	if ctx == nil {
 		return syncSummary{}, errors.New("schedule-sync: nil context")
 	}
@@ -183,7 +219,7 @@ func syncAll(ctx context.Context, cfg *config.Config, store channelSyncStore, sc
 	)...)
 
 	for _, def := range defs {
-		created, recErr := reconcileSchedule(ctx, sc, def)
+		created, recErr := reconcileSchedule(ctx, sc, def, forceState)
 		if recErr != nil {
 			return syncSummary{}, fmt.Errorf("schedule-sync: reconcile schedule %q: %w", def.ID, recErr)
 		}
@@ -236,9 +272,11 @@ func buildScheduleOptions(def workflows.ScheduleDefinition) client.ScheduleOptio
 // Pre-conditions: sc must be non-nil; def.ID must be non-empty.
 //
 // Post-conditions: returns created=true only when the schedule was newly
-// created. When the schedule already existed, its spec, action, paused state,
-// and note are refreshed and created=false is returned.
-func reconcileSchedule(ctx context.Context, sc temporalScheduleClient, def workflows.ScheduleDefinition) (bool, error) {
+// created (applying def.Paused and def.Note). When the schedule already
+// existed, its spec and action are refreshed and created=false is returned;
+// its existing Paused and Note fields are preserved unless forceState is true
+// or the existing schedule state is nil.
+func reconcileSchedule(ctx context.Context, sc temporalScheduleClient, def workflows.ScheduleDefinition, forceState bool) (bool, error) {
 	if sc == nil {
 		return false, errors.New("schedule-sync: nil schedule client")
 	}
@@ -261,11 +299,11 @@ func reconcileSchedule(ctx context.Context, sc temporalScheduleClient, def workf
 			sched := in.Description.Schedule
 			sched.Spec = &opts.Spec
 			sched.Action = opts.Action
-			if sched.State != nil {
+			if sched.State == nil {
+				sched.State = &client.ScheduleState{Paused: def.Paused, Note: def.Note}
+			} else if forceState {
 				sched.State.Paused = def.Paused
 				sched.State.Note = def.Note
-			} else {
-				sched.State = &client.ScheduleState{Paused: def.Paused, Note: def.Note}
 			}
 			return &client.ScheduleUpdate{Schedule: &sched}, nil
 		},
