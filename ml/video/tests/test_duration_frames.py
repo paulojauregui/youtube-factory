@@ -46,7 +46,6 @@ def _spec_payload(**overrides: Any) -> dict[str, Any]:
         (49 / 16, 16, 49),
         (81 / 16, 16, 81),
         (121 / 16, 16, 121),
-        (161 / 16, 16, 161),
         # Nearest 4*k + 1 rounding (1 below, 1 above, exact midpoint snaps up).
         (48 / 16, 16, 49),
         (50 / 16, 16, 49),
@@ -81,7 +80,9 @@ def test_resolve_num_frames_exact_and_nearest_snapping(
         (0.05, 16, MIN_NUM_FRAMES),
         (0.5, 16, MIN_NUM_FRAMES),
         (1.0, 16, MIN_NUM_FRAMES),
+        (7.5, 16, 121),
         (10.5, 16, MAX_NUM_FRAMES),
+        (12.0, 16, 121),
         (15.0, 16, MAX_NUM_FRAMES),
         (60.0, 24, MAX_NUM_FRAMES),
     ],
@@ -89,9 +90,12 @@ def test_resolve_num_frames_exact_and_nearest_snapping(
 def test_resolve_num_frames_clamping(duration_sec: float, fps: int, expected: int) -> None:
     """Short and long durations clamp cleanly to [MIN_NUM_FRAMES, MAX_NUM_FRAMES].
 
-    Pre-conditions: duration_sec produces raw frame counts outside bounds.
-    Post-conditions: result equals MIN_NUM_FRAMES or MAX_NUM_FRAMES and obeys 4*k+1.
+    Pre-conditions: duration_sec produces raw frame counts outside bounds or at
+    the native Wan2.2 121-frame cap.
+    Post-conditions: result equals MIN_NUM_FRAMES or MAX_NUM_FRAMES (121) and
+    obeys 4*k+1.
     """
+    assert MAX_NUM_FRAMES == 121
     got = resolve_num_frames(duration_sec, fps=fps)
     assert got == expected
     assert (got - 1) % NUM_FRAMES_MODULUS == 0

@@ -38,6 +38,8 @@ import (
 //   - Scene count is bounded by [MinScenes, MaxScenes].
 //   - Total runtime is bounded by [MinTotalDurationSec, MaxTotalDurationSec].
 //   - Per-scene runtime is bounded by [MinSceneDurationSec, MaxSceneDurationSec].
+//   - Spoken narration word counts are bounded by MaxSceneWords per scene and
+//     MaxTotalWords across all scenes.
 //   - A spoken hook is at most MaxHookDurationSec seconds, measured at
 //     HookWordsPerSecond words per second, and at most MaxHookChars runes.
 //   - Minimum content lengths are MinNarrationChars, MinVisualPromptChars and
@@ -64,6 +66,12 @@ const (
 	// of a single scene.
 	MinSceneDurationSec = 3
 	MaxSceneDurationSec = 10
+
+	// MaxSceneWords and MaxTotalWords bound the inclusive spoken word counts
+	// per scene and across the full script so narration stays within the native
+	// Wan2.2 121-frame (7.56s) scene window and 60s Shorts ceiling.
+	MaxSceneWords = 18
+	MaxTotalWords = 130
 
 	// MaxHookDurationSec is the inclusive maximum spoken length of the hook;
 	// HookWordsPerSecond is the assumed narration cadence used to estimate it;
@@ -127,6 +135,10 @@ const (
 	CodeHookMismatch = "hook_mismatch"
 	// CodeMissingShortsTag marks a Tags slice without a #Shorts entry.
 	CodeMissingShortsTag = "missing_shorts_tag"
+	// CodeSceneNarrationTooLong marks a scene whose spoken word count exceeds MaxSceneWords.
+	CodeSceneNarrationTooLong = "scene_narration_too_long"
+	// CodeTotalNarrationTooLong marks a script whose summed spoken word count exceeds MaxTotalWords.
+	CodeTotalNarrationTooLong = "total_narration_too_long"
 )
 
 // Sentinel errors exported by this package. They are the only error identities
@@ -386,10 +398,11 @@ func (s *ShortScript) Normalize() {
 //   - Checked rules, in order: nil script; Title rune length in
 //     [MinTitleChars, MaxTitleChars]; Hook non-empty, <= MaxHookChars runes and
 //     <= MaxHookDurationSec estimated seconds; scene count in [MinScenes,
-//     MaxScenes]; per-scene numbering, text lengths and duration window;
-//     hook/scene-1 prefix alignment; total duration in [MinTotalDurationSec,
-//     MaxTotalDurationSec]; non-empty Tags with #Shorts; non-empty Description;
-//     ThumbnailPrompt rune length >= MinVisualPromptChars.
+//     MaxScenes]; per-scene numbering, text lengths, spoken word count
+//     <= MaxSceneWords and duration window; hook/scene-1 prefix alignment; total
+//     duration in [MinTotalDurationSec, MaxTotalDurationSec] and total spoken
+//     word count <= MaxTotalWords; non-empty Tags with #Shorts; non-empty
+//     Description; ThumbnailPrompt rune length >= MinVisualPromptChars.
 //   - Every message is derived from the script content alone and never contains
 //     credentials or upstream response bodies.
 func (s *ShortScript) Validate() error {
@@ -441,6 +454,7 @@ func (s *ShortScript) Validate() error {
 	}
 
 	// Rule 5: per-scene contract.
+	totalWords := 0
 	for i := range s.Scenes {
 		scene := s.Scenes[i]
 		prefix := fmt.Sprintf("scenes[%d]", i)
@@ -454,6 +468,13 @@ func (s *ShortScript) Validate() error {
 		if n := utf8.RuneCountInString(narration); n < MinNarrationChars {
 			add(prefix+".narration", lengthCode(n, MinNarrationChars, -1),
 				"narration length %d is below the %d character minimum", n, MinNarrationChars)
+		}
+		sceneWords := len(strings.Fields(narration))
+		totalWords += sceneWords
+		if sceneWords > MaxSceneWords {
+			add(prefix+".narration", CodeSceneNarrationTooLong,
+				"narration has %d spoken words, exceeding the %d word maximum per scene",
+				sceneWords, MaxSceneWords)
 		}
 
 		visual := strings.TrimSpace(scene.VisualPrompt)
@@ -484,11 +505,16 @@ func (s *ShortScript) Validate() error {
 		}
 	}
 
-	// Rule 7: total runtime window.
+	// Rule 7: total runtime window and spoken word budget.
 	if total := s.TotalDurationSec(); total < MinTotalDurationSec || total > MaxTotalDurationSec {
 		add("scenes", CodeInvalidRange,
 			"total duration %ds is outside [%d, %d] seconds",
 			total, MinTotalDurationSec, MaxTotalDurationSec)
+	}
+	if totalWords > MaxTotalWords {
+		add("scenes", CodeTotalNarrationTooLong,
+			"total narration has %d spoken words, exceeding the %d word maximum",
+			totalWords, MaxTotalWords)
 	}
 
 	// Rule 8: tags, including the mandatory #Shorts entry.

@@ -29,20 +29,23 @@ import (
 //
 // Pre-conditions: WorkflowID, NarrationS3Key and SubtitlesS3Key must be non-empty,
 // SceneClipS3Keys must be non-empty and ordered by ascending scene number,
-// KeyframeS3Keys may be empty or shorter than SceneClipS3Keys, BGMS3Key may be
-// empty for a music-free render, and FinalVersion <= 0 selects version 1.
+// KeyframeS3Keys may be empty or shorter than SceneClipS3Keys, SceneDurationsSec
+// when non-empty must align one-to-one with SceneClipS3Keys with finite
+// non-negative durations in seconds, BGMS3Key may be empty for a music-free
+// render, and FinalVersion <= 0 selects version 1.
 // Post-conditions: the payload references stored objects only, never local paths
 // and never credentials, so the same input replayed on another worker produces the
 // same artefacts.
 type CompositeVideoInput struct {
-	WorkflowID      string               `json:"workflow_id"`
-	Channel         config.ChannelConfig `json:"channel"`
-	SceneClipS3Keys []string             `json:"scene_clip_s3_keys"`
-	KeyframeS3Keys  []string             `json:"keyframe_s3_keys,omitempty"`
-	NarrationS3Key  string               `json:"narration_s3_key"`
-	SubtitlesS3Key  string               `json:"subtitles_s3_key"`
-	BGMS3Key        string               `json:"bgm_s3_key,omitempty"`
-	FinalVersion    int                  `json:"final_version,omitempty"`
+	WorkflowID        string               `json:"workflow_id"`
+	Channel           config.ChannelConfig `json:"channel"`
+	SceneClipS3Keys   []string             `json:"scene_clip_s3_keys"`
+	KeyframeS3Keys    []string             `json:"keyframe_s3_keys,omitempty"`
+	SceneDurationsSec []float64            `json:"scene_durations_sec,omitempty"`
+	NarrationS3Key    string               `json:"narration_s3_key"`
+	SubtitlesS3Key    string               `json:"subtitles_s3_key"`
+	BGMS3Key          string               `json:"bgm_s3_key,omitempty"`
+	FinalVersion      int                  `json:"final_version,omitempty"`
 }
 
 // CompositeVideoOutput carries the stored final render and its review artefacts.
@@ -157,6 +160,7 @@ func (a *CPUActivities) CompositeVideoActivity(ctx context.Context, in Composite
 
 	req := composite.CompositeRequest{
 		Clips:              clips,
+		SceneDurationsSec:  in.SceneDurationsSec,
 		NarrationPath:      narrationPath,
 		BGMPath:            bgmPath,
 		SubtitlesPath:      subtitlesPath,

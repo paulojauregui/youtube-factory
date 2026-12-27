@@ -95,7 +95,8 @@ DEFAULT_S3_REGION: Final[str] = "us-east-1"
 DEFAULT_HF_HOME: Final[str] = "/models"
 DEFAULT_SEED: Final[int] = 42
 MIN_NUM_FRAMES: Final[int] = 17
-MAX_NUM_FRAMES: Final[int] = 161
+# 7.56s at 16fps: native Wan2.2 temporal coherence window (4*30 + 1).
+MAX_NUM_FRAMES: Final[int] = 121
 MIN_FPS: Final[int] = 8
 MAX_FPS: Final[int] = 60
 NUM_FRAMES_MODULUS: Final[int] = 4

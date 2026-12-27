@@ -610,3 +610,40 @@ func TestGeneratorExhaustedRetries(t *testing.T) {
 		}
 	})
 }
+
+func TestPromptsEnforceSpokenWordBudgets(t *testing.T) {
+	t.Parallel()
+
+	sys := SystemPrompt()
+	for _, want := range []string{
+		"at most 18 spoken words per scene",
+		"10-16 words / 4-7 seconds per scene",
+		"at most 130 total spoken words",
+		"80-125 words",
+		"6-9",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("SystemPrompt() missing %q:\n%s", want, sys)
+		}
+	}
+
+	repair := repairPrompt(&ValidationError{
+		Issues: []ValidationIssue{{
+			Field:   "scenes[1].narration",
+			Code:    CodeSceneNarrationTooLong,
+			Message: "narration has 22 spoken words, exceeding the 18 word maximum per scene",
+		}},
+	})
+	for _, want := range []string{
+		CodeSceneNarrationTooLong,
+		"at most 18 spoken words per scene",
+		"10-16 words / 4-7 seconds per scene",
+		"at most 130 total spoken words",
+		"80-125 words",
+		"6-9",
+	} {
+		if !strings.Contains(repair, want) {
+			t.Errorf("repairPrompt() missing %q:\n%s", want, repair)
+		}
+	}
+}

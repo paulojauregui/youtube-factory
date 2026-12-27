@@ -91,7 +91,7 @@ const (
 	DefaultTTSTimeoutSec     = 600
 	DefaultAlignerTimeoutSec = 300
 	DefaultImageTimeoutSec   = 600
-	DefaultVideoTimeoutSec   = 900
+	DefaultVideoTimeoutSec   = 1800
 )
 
 // VideoModelTier selects the video generation model family used for a scene.

@@ -1282,14 +1282,17 @@ func TestProduceShortWorkflow_PersistsFailedStateOnUnhandledError(t *testing.T) 
 
 // TestProduceShortWorkflow_WhisperXAlignedVideoDurations verifies that
 // ProduceShortWorkflow forwards WhisperX-aligned per-scene float64 durations
-// from AlignSubtitlesActivity into RenderSceneVideoActivity and falls back to
+// from AlignSubtitlesActivity into RenderSceneVideoActivity (falling back to
 // float64(sc.DurationSec) whenever a scene's aligned duration is absent or
-// non-positive.
+// non-positive) and into CompositeVideoActivity.SceneDurationsSec when at least
+// one scene has a positive aligned duration.
 //
 // Pre-conditions: newTestScript yields 5 scenes each with scripted DurationSec 6.
 // Post-conditions: scenes present in AlignSubtitlesOutput.SceneDurationsSec with
-// positive values render with their exact float64 aligned durations, while absent
-// or non-positive scenes fall back to 6.0.
+// positive values render with their exact float64 aligned durations, absent or
+// non-positive scenes fall back to 6.0 for video rendering, and
+// CompositeVideoInput.SceneDurationsSec carries the ordered aligned durations
+// (or remains empty when no positive aligned duration was reported).
 func TestProduceShortWorkflow_WhisperXAlignedVideoDurations(t *testing.T) {
 	t.Parallel()
 
@@ -1332,6 +1335,8 @@ func TestProduceShortWorkflow_WhisperXAlignedVideoDurations(t *testing.T) {
 			4: 7.125,
 			5: 6.0,
 		}, gotDurations)
+		require.Len(t, h.CompositeCalls, 1)
+		require.Equal(t, []float64{3.425, 5.875, 0, 7.125, 0}, h.CompositeCalls[0].SceneDurationsSec)
 	})
 
 	t.Run("falls back to scripted DurationSec when aligner omits SceneDurationsSec", func(t *testing.T) {
@@ -1353,5 +1358,7 @@ func TestProduceShortWorkflow_WhisperXAlignedVideoDurations(t *testing.T) {
 		for _, call := range h.RenderCalls {
 			require.Equal(t, 6.0, call.DurationSec, "scene %d should fall back to scripted duration", call.SceneNumber)
 		}
+		require.Len(t, h.CompositeCalls, 1)
+		require.Empty(t, h.CompositeCalls[0].SceneDurationsSec)
 	})
 }
