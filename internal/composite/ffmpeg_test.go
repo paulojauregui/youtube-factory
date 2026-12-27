@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -250,4 +251,188 @@ func TestAudioEnvelopeAndContactSheetUnit(t *testing.T) {
 	if _, err := png.Decode(f); err != nil {
 		t.Fatalf("png.Decode: %v", err)
 	}
+}
+
+// scriptedRunner dispatches each Run call to a user-provided callback for
+// deterministic multi-step tests involving ffprobe and ffmpeg.
+//
+// Pre-conditions: fn is non-nil; used from a single goroutine inside a test.
+// Post-conditions: records every invoked executable name in names.
+type scriptedRunner struct {
+	names []string
+	fn    func(ctx context.Context, name string, args ...string) ([]byte, []byte, error)
+}
+
+// Run satisfies CommandRunner by delegating to s.fn.
+func (s *scriptedRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	s.names = append(s.names, name)
+	return s.fn(ctx, name, args...)
+}
+
+func TestPerSceneDurationLockFilterAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	const baseScale = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p"
+
+	makeReq := func(clips int) CompositeRequest {
+		c := make([]string, clips)
+		for i := range c {
+			c[i] = filepath.Join(dir, "clip"+string(rune('0'+i))+".mp4")
+		}
+		return CompositeRequest{
+			Clips:           c,
+			NarrationPath:   filepath.Join(dir, "narration.wav"),
+			SubtitlesPath:   filepath.Join(dir, "subs.ass"),
+			LUTPath:         filepath.Join(dir, "look.cube"),
+			OutputVideoPath: filepath.Join(dir, "out.mp4"),
+			BGMVolume:       0.25,
+		}
+	}
+
+	t.Run("empty SceneDurationsSec preserves exact base filter", func(t *testing.T) {
+		req := makeReq(1)
+		graph, err := BuildFilterComplex(req)
+		if err != nil {
+			t.Fatalf("BuildFilterComplex: %v", err)
+		}
+		wantPrefix := "[0:v]" + baseScale + "[vcat];"
+		if !strings.HasPrefix(graph, wantPrefix) {
+			t.Fatalf("graph prefix mismatch:\ngot:  %s\nwant prefix: %s", graph, wantPrefix)
+		}
+		if strings.Contains(graph, "setpts=") || strings.Contains(graph, "tpad=") || strings.Contains(graph, "trim=") {
+			t.Fatalf("unexpected retiming filter without SceneDurationsSec: %s", graph)
+		}
+	})
+
+	t.Run("setpts within range without tpad", func(t *testing.T) {
+		req := makeReq(1)
+		req.SceneDurationsSec = []float64{5.6}
+		req.ClipDurationsSec = []float64{5.0}
+		graph, err := BuildFilterComplex(req)
+		if err != nil {
+			t.Fatalf("BuildFilterComplex: %v", err)
+		}
+		want := "[0:v]" + baseScale + ",setpts=1.1200*PTS,trim=duration=5.600,setpts=PTS-STARTPTS[vcat];"
+		if !strings.HasPrefix(graph, want) {
+			t.Fatalf("in-range setpts mismatch:\ngot:  %s\nwant prefix: %s", graph, want)
+		}
+		if strings.Contains(graph, "tpad=") {
+			t.Fatalf("in-range retiming must not emit tpad: %s", graph)
+		}
+	})
+
+	t.Run("lower clamp 0.80x and upper clamp 1.25x with tpad", func(t *testing.T) {
+		req := makeReq(4)
+		req.SceneDurationsSec = []float64{
+			3.0,  // ratio 0.60 -> clamped to 0.80, eff 4.0 >= 3.0 -> trim only
+			6.28, // ratio 1.256 -> clamped to 1.25, eff 6.25 (within 0.05 of 6.28) -> no tpad
+			8.0,  // ratio 1.60 -> clamped to 1.25, eff 6.25 < 7.95 -> tpad 1.750s + trim 8.000s
+			0.0,  // zero target -> exact base filter unchanged
+		}
+		req.ClipDurationsSec = []float64{5.0, 5.0, 5.0, 5.0}
+		graph, err := BuildFilterComplex(req)
+		if err != nil {
+			t.Fatalf("BuildFilterComplex: %v", err)
+		}
+		for _, want := range []string{
+			"[0:v]" + baseScale + ",setpts=0.8000*PTS,trim=duration=3.000,setpts=PTS-STARTPTS[v0];",
+			"[1:v]" + baseScale + ",setpts=1.2500*PTS,trim=duration=6.280,setpts=PTS-STARTPTS[v1];",
+			"[2:v]" + baseScale + ",setpts=1.2500*PTS,tpad=stop_mode=clone:stop_duration=1.750,trim=duration=8.000,setpts=PTS-STARTPTS[v2];",
+			"[3:v]" + baseScale + "[v3];",
+		} {
+			if !strings.Contains(graph, want) {
+				t.Errorf("multi-clip graph missing %q\ngraph=%s", want, graph)
+			}
+		}
+	})
+
+	t.Run("validation rejects mismatched negative NaN and Inf durations", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*CompositeRequest)
+		}{
+			{"scene length mismatch", func(r *CompositeRequest) { r.SceneDurationsSec = []float64{5.0} }},
+			{"clip length mismatch", func(r *CompositeRequest) { r.ClipDurationsSec = []float64{5.0} }},
+			{"scene negative", func(r *CompositeRequest) { r.SceneDurationsSec = []float64{5.0, -0.1} }},
+			{"clip negative", func(r *CompositeRequest) { r.ClipDurationsSec = []float64{-1.0, 5.0} }},
+			{"scene NaN", func(r *CompositeRequest) { r.SceneDurationsSec = []float64{math.NaN(), 5.0} }},
+			{"clip NaN", func(r *CompositeRequest) { r.ClipDurationsSec = []float64{5.0, math.NaN()} }},
+			{"scene +Inf", func(r *CompositeRequest) { r.SceneDurationsSec = []float64{math.Inf(1), 5.0} }},
+			{"clip -Inf", func(r *CompositeRequest) { r.ClipDurationsSec = []float64{5.0, math.Inf(-1)} }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := makeReq(2)
+				tc.mutate(&req)
+				if err := req.Validate(); !errors.Is(err, ErrInvalidRequest) {
+					t.Fatalf("Validate() = %v, want ErrInvalidRequest", err)
+				}
+			})
+		}
+	})
+
+	t.Run("Composite probes clips via ffprobe and degrades gracefully on probe failure", func(t *testing.T) {
+		lut := writeFile(t, dir, "look.cube", "TITLE archival\nLUT_3D_SIZE 2\n0 0 0\n1 1 1\n")
+		ass := writeFile(t, dir, "subs.ass", assDocument("1080", "1920"))
+
+		out1 := filepath.Join(dir, "out_probed.mp4")
+		req1 := CompositeRequest{
+			Clips:             []string{filepath.Join(dir, "clip0.mp4")},
+			SceneDurationsSec: []float64{8.0},
+			NarrationPath:     filepath.Join(dir, "narration.wav"),
+			SubtitlesPath:     ass,
+			LUTPath:           lut,
+			OutputVideoPath:   out1,
+		}
+		okRunner := &scriptedRunner{
+			fn: func(_ context.Context, name string, _ ...string) ([]byte, []byte, error) {
+				if strings.HasSuffix(name, "ffprobe") {
+					return []byte("5.000\n"), nil, nil
+				}
+				if err := os.WriteFile(out1, []byte("mp4-bytes"), 0o644); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, nil
+			},
+		}
+		comp, err := NewCompositor(WithFFmpegBinary("/usr/bin/ffmpeg"), WithCommandRunner(okRunner))
+		if err != nil {
+			t.Fatalf("NewCompositor: %v", err)
+		}
+		res, err := comp.Composite(context.Background(), req1)
+		if err != nil {
+			t.Fatalf("Composite probed: %v", err)
+		}
+		if len(okRunner.names) != 2 || okRunner.names[0] != "/usr/bin/ffprobe" || okRunner.names[1] != "/usr/bin/ffmpeg" {
+			t.Fatalf("unexpected command sequence: %v", okRunner.names)
+		}
+		if !strings.Contains(res.FilterComplex, "setpts=1.2500*PTS,tpad=stop_mode=clone:stop_duration=1.750,trim=duration=8.000,setpts=PTS-STARTPTS") {
+			t.Fatalf("probed FilterComplex missing expected duration lock: %s", res.FilterComplex)
+		}
+
+		out2 := filepath.Join(dir, "out_fallback.mp4")
+		req2 := req1
+		req2.OutputVideoPath = out2
+		failProbeRunner := &scriptedRunner{
+			fn: func(_ context.Context, name string, _ ...string) ([]byte, []byte, error) {
+				if strings.HasSuffix(name, "ffprobe") {
+					return nil, []byte("probe failed"), errors.New("exit 1")
+				}
+				if err := os.WriteFile(out2, []byte("mp4-bytes"), 0o644); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, nil
+			},
+		}
+		comp2, err := NewCompositor(WithFFmpegBinary("ffmpeg"), WithCommandRunner(failProbeRunner))
+		if err != nil {
+			t.Fatalf("NewCompositor: %v", err)
+		}
+		res2, err := comp2.Composite(context.Background(), req2)
+		if err != nil {
+			t.Fatalf("Composite with failing ffprobe should still succeed: %v", err)
+		}
+		if strings.Contains(res2.FilterComplex, "setpts=") || strings.Contains(res2.FilterComplex, "tpad=") {
+			t.Fatalf("failed probe must disable per-scene scaling, got: %s", res2.FilterComplex)
+		}
+	})
 }

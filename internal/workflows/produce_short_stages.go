@@ -371,7 +371,7 @@ func (r *shortRunner) renderSceneWithOOMFallback(ctx workflow.Context, sceneNum 
 		in := RenderSceneVideoInput{WorkflowID: r.wfID, Attempt: attempt, SceneNumber: sceneNum, ClipVersion: clipVer,
 			KeyframeS3Key: st.KeyframeS3Key, Prompt: prompt, ModelTier: tier, DurationSec: durationSec,
 			ForceRegenerate: forceRegen, BrandTokens: r.in.Channel.BrandTokens}
-		err := workflow.ExecuteActivity(r.gpuCtx(ctx, 15*time.Minute, 90*time.Second, 2,
+		err := workflow.ExecuteActivity(r.gpuCtx(ctx, 30*time.Minute, 90*time.Second, 2,
 			ErrTypeGPUOOM, ErrTypeStageDataErr, ErrTypeInvalidInput), gpuActs.RenderSceneVideoActivity, in).Get(ctx, &out)
 		return out, err
 	}
@@ -454,7 +454,9 @@ func (r *shortRunner) runInitialVideoWindow(ctx workflow.Context) (bool, error) 
 // and background music.
 //
 // Pre-conditions: every scene carries a clip key and the media keys are populated.
-// Post-conditions: r.finalKey, r.contactSheetKey and r.finalVersion are set.
+// Post-conditions: r.finalKey, r.contactSheetKey and r.finalVersion are set; when
+// at least one scene has a positive finite WhisperX-aligned duration,
+// CompositeVideoInput.SceneDurationsSec is populated in ascending scene order.
 func (r *shortRunner) runComposite(ctx workflow.Context) error {
 	if err := r.syncState(ctx, db.RunStateCompositing, false, nil, nil); err != nil {
 		return err
@@ -462,10 +464,20 @@ func (r *shortRunner) runComposite(ctx workflow.Context) error {
 	ordered := r.orderedSceneNumbers()
 	clips := make([]string, 0, len(ordered))
 	keyframes := make([]string, 0, len(ordered))
+	sceneDurations := make([]float64, 0, len(ordered))
+	hasAlignedDurations := false
 	for _, n := range ordered {
 		st := r.scenes[n]
 		clips = append(clips, st.ClipS3Key)
 		keyframes = append(keyframes, st.KeyframeS3Key)
+		dur := r.alignedSceneDurations[n]
+		if math.IsNaN(dur) || math.IsInf(dur, 0) || dur < 0 {
+			dur = 0
+		}
+		if dur > 0 {
+			hasAlignedDurations = true
+		}
+		sceneDurations = append(sceneDurations, dur)
 	}
 	r.finalVersion++
 
@@ -473,6 +485,9 @@ func (r *shortRunner) runComposite(ctx workflow.Context) error {
 	compIn := CompositeVideoInput{WorkflowID: r.wfID, Channel: r.in.Channel, SceneClipS3Keys: clips,
 		KeyframeS3Keys: keyframes, NarrationS3Key: r.narrationKey, SubtitlesS3Key: r.subtitlesKey,
 		BGMS3Key: r.bgmKey, FinalVersion: r.finalVersion}
+	if hasAlignedDurations {
+		compIn.SceneDurationsSec = sceneDurations
+	}
 	if err := workflow.ExecuteActivity(r.cpuCtx(ctx, 300*time.Second, 0, 2,
 		ErrTypeSafeZoneViolation, ErrTypeInvalidInput), cpuActs.CompositeVideoActivity, compIn).Get(ctx, &compOut); err != nil {
 		return err

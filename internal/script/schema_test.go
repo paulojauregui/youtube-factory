@@ -331,3 +331,53 @@ func TestShortScriptNormalizeAndMultiIssue(t *testing.T) {
 		}
 	})
 }
+
+// wordsOf returns a deterministic space-separated string of exactly n words.
+//
+// Pre-conditions: n >= 0.
+// Post-conditions: len(strings.Fields(result)) == n.
+func wordsOf(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = fmt.Sprintf("w%d", i+1)
+	}
+	return strings.Join(parts, " ")
+}
+
+func TestShortScriptWordBudgetValidation(t *testing.T) {
+	t.Run("per-scene 18 words accepted and 19 words rejected", func(t *testing.T) {
+		s := newSchemaTestScript(5, 6)
+		s.Scenes[1].Narration = wordsOf(MaxSceneWords)
+		if err := s.Validate(); err != nil {
+			t.Fatalf("Validate() at %d scene words = %v, want nil", MaxSceneWords, err)
+		}
+
+		s.Scenes[1].Narration = wordsOf(MaxSceneWords + 1)
+		mustIssue(t, s.Validate(), "scenes[1].narration", CodeSceneNarrationTooLong)
+	})
+
+	t.Run("total 130 words accepted and 131 words rejected without tripping per-scene limit", func(t *testing.T) {
+		// 8 scenes * 6s = 48s.
+		// Scene 0: 9-word hook + 7 extra = 16 words.
+		// Scenes 1..6: 16 words each (96 words).
+		// Scene 7: 18 words. Total = 16 + 96 + 18 = 130 words.
+		s := newSchemaTestScript(8, 6)
+		s.Scenes[0].Narration = testHook + " " + wordsOf(7)
+		for i := 1; i <= 6; i++ {
+			s.Scenes[i].Narration = wordsOf(16)
+		}
+		s.Scenes[7].Narration = wordsOf(18)
+
+		if err := s.Validate(); err != nil {
+			t.Fatalf("Validate() at %d total words = %v, want nil", MaxTotalWords, err)
+		}
+
+		// Increase scene 1 from 16 to 17 words (still <= MaxSceneWords=18); total becomes 131.
+		s.Scenes[1].Narration = wordsOf(17)
+		err := s.Validate()
+		mustIssue(t, err, "scenes", CodeTotalNarrationTooLong)
+		if hasIssue(t, err, "scenes[1].narration", CodeSceneNarrationTooLong) {
+			t.Fatalf("unexpected %s issue when scene has 17 words: %v", CodeSceneNarrationTooLong, err)
+		}
+	})
+}

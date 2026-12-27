@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,17 @@ const (
 	DefaultBGMVolume          = 0.35
 	DefaultSidechainAttackMS  = 40.0
 	DefaultSidechainReleaseMS = 350.0
+)
+
+// Per-scene PTS scaling bounds applied when locking scene clips to WhisperX-aligned
+// spoken narration durations.
+// Pre-conditions: none; these are compile-time pipeline invariants.
+// Post-conditions: MinScenePTSFactor <= 1.0 <= MaxScenePTSFactor so clips are
+// gently retimed within [0.80x, 1.25x] before falling back to final-frame clone
+// padding (tpad) or trimming.
+const (
+	MinScenePTSFactor = 0.80
+	MaxScenePTSFactor = 1.25
 )
 
 // Sentinel errors returned by compositor validation and process execution.
@@ -65,10 +77,14 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 }
 
 // CompositeRequest describes a single deterministic render of the finished short.
-// Pre-conditions: paths are local filesystem paths visible to the ffmpeg process.
+// Pre-conditions: paths are local filesystem paths visible to the ffmpeg process;
+// SceneDurationsSec and ClipDurationsSec are optional parallel slices aligned with
+// Clips whose entries, when provided, are finite and non-negative.
 // Post-conditions: Validate reports precisely the malformed field combinations rejected by the pipeline.
 type CompositeRequest struct {
 	Clips              []string
+	SceneDurationsSec  []float64
+	ClipDurationsSec   []float64
 	NarrationPath      string
 	BGMPath            string
 	SubtitlesPath      string
@@ -86,7 +102,7 @@ type CompositeRequest struct {
 
 // Validate checks the request invariants required before any process is spawned.
 // Pre-conditions: r is a value copy of the caller's request; no files need to exist yet.
-// Post-conditions: nil is returned only when every required path is set, the LUT ends in .cube, CRF is in [0,51], BGMVolume is non-negative and EnvelopeBuckets is within [0,MaxEnvelopeBuckets]; otherwise an error wrapping ErrInvalidRequest is returned.
+// Post-conditions: nil is returned only when every required path is set, the LUT ends in .cube, CRF is in [0,51], BGMVolume is non-negative, EnvelopeBuckets is within [0,MaxEnvelopeBuckets], and any non-empty SceneDurationsSec or ClipDurationsSec slice matches len(Clips) with finite non-negative durations; otherwise an error wrapping ErrInvalidRequest is returned.
 func (r CompositeRequest) Validate() error {
 	if len(r.Clips) == 0 {
 		return fmt.Errorf("%w: at least one clip is required", ErrInvalidRequest)
@@ -95,6 +111,12 @@ func (r CompositeRequest) Validate() error {
 		if strings.TrimSpace(clip) == "" {
 			return fmt.Errorf("%w: clip %d is blank", ErrInvalidRequest, i)
 		}
+	}
+	if err := validateClipDurations("scene durations", r.SceneDurationsSec, len(r.Clips)); err != nil {
+		return err
+	}
+	if err := validateClipDurations("clip durations", r.ClipDurationsSec, len(r.Clips)); err != nil {
+		return err
 	}
 	if strings.TrimSpace(r.NarrationPath) == "" {
 		return fmt.Errorf("%w: narration path is blank", ErrInvalidRequest)
@@ -223,7 +245,13 @@ func EscapeFilterPath(p string) string {
 
 // BuildFilterComplex renders the filtergraph string for a request.
 // Pre-conditions: req must satisfy Validate and describe clips plus a narration stream.
-// Post-conditions: the returned graph always exposes [vout] and [aout]; the LUT and ASS filters are applied after concatenation and before the video output label, and the audio branch uses sidechain ducking only when BGMPath is set.
+// Post-conditions: the returned graph always exposes [vout] and [aout]; when both
+// SceneDurationsSec and ClipDurationsSec carry positive durations for clip i, that
+// clip is retimed with clamped setpts, optionally final-frame cloned via tpad when
+// retimed length falls more than 50ms short of target, and trimmed to target;
+// otherwise the base scale/crop/fps/format chain is preserved verbatim; the LUT
+// and ASS filters are applied after concatenation and before [vout], and the audio
+// branch uses sidechain ducking only when BGMPath is set.
 func BuildFilterComplex(req CompositeRequest) (string, error) {
 	if err := req.Validate(); err != nil {
 		return "", err
@@ -232,12 +260,12 @@ func BuildFilterComplex(req CompositeRequest) (string, error) {
 	scale := "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p"
 	var video string
 	if n == 1 {
-		video = fmt.Sprintf("[0:v]%s[vcat]", scale)
+		video = fmt.Sprintf("[0:v]%s[vcat]", buildClipVideoFilter(scale, 0, req))
 	} else {
 		parts := make([]string, 0, n+1)
 		refs := make([]string, 0, n)
 		for i := 0; i < n; i++ {
-			parts = append(parts, fmt.Sprintf("[%d:v]%s[v%d]", i, scale, i))
+			parts = append(parts, fmt.Sprintf("[%d:v]%s[v%d]", i, buildClipVideoFilter(scale, i, req), i))
 			refs = append(refs, fmt.Sprintf("[v%d]", i))
 		}
 		parts = append(parts, fmt.Sprintf("%sconcat=n=%d:v=1:a=0[vcat]", strings.Join(refs, ""), n))
@@ -362,6 +390,26 @@ func (c *Compositor) Composite(ctx context.Context, req CompositeRequest) (*Comp
 		return nil, fmt.Errorf("%w: lut %s is empty", ErrInvalidRequest, req.LUTPath)
 	}
 
+	if len(req.SceneDurationsSec) > 0 && len(req.ClipDurationsSec) == 0 {
+		probed := make([]float64, len(req.Clips))
+		hasValidProbe := false
+		ffprobeBin := deriveFFprobeBinary(c.ffmpegBin)
+		for i, clip := range req.Clips {
+			if req.SceneDurationsSec[i] <= 0 {
+				continue
+			}
+			dur, probeErr := probeClipDuration(ctx, c.runner, ffprobeBin, clip)
+			if probeErr != nil {
+				continue
+			}
+			probed[i] = dur
+			hasValidProbe = true
+		}
+		if hasValidProbe {
+			req.ClipDurationsSec = probed
+		}
+	}
+
 	args, fc, err := BuildFFmpegArgs(req)
 	if err != nil {
 		return nil, err
@@ -403,6 +451,100 @@ func (c *Compositor) Composite(ctx context.Context, req CompositeRequest) (*Comp
 		res.AudioEnvelope = env
 	}
 	return res, nil
+}
+
+// validateClipDurations checks an optional duration slice parallel to Clips.
+// Pre-conditions: name labels the slice in diagnostics; clipCount >= 1.
+// Post-conditions: returns nil when durations is empty or has length clipCount
+// with every element finite and >= 0; otherwise wraps ErrInvalidRequest.
+func validateClipDurations(name string, durations []float64, clipCount int) error {
+	if len(durations) == 0 {
+		return nil
+	}
+	if len(durations) != clipCount {
+		return fmt.Errorf("%w: %s length %d does not match clips length %d", ErrInvalidRequest, name, len(durations), clipCount)
+	}
+	for i, d := range durations {
+		if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
+			return fmt.Errorf("%w: %s[%d] %v must be finite and >= 0", ErrInvalidRequest, name, i, d)
+		}
+	}
+	return nil
+}
+
+// buildClipVideoFilter constructs the per-clip video filter chain for clip i.
+// Pre-conditions: req has passed Validate and 0 <= i < len(req.Clips).
+// Post-conditions: returns baseScale verbatim when either duration slice is empty
+// or clip i lacks positive target and source durations; otherwise appends clamped
+// setpts retiming, optional tpad final-frame cloning when retimed duration falls
+// more than 50ms below target, and exact trim + PTS reset.
+func buildClipVideoFilter(baseScale string, i int, req CompositeRequest) string {
+	if len(req.SceneDurationsSec) == 0 || len(req.ClipDurationsSec) == 0 {
+		return baseScale
+	}
+	target := req.SceneDurationsSec[i]
+	src := req.ClipDurationsSec[i]
+	if target <= 0 || src <= 0 {
+		return baseScale
+	}
+	ptsFactor := target / src
+	if ptsFactor < MinScenePTSFactor {
+		ptsFactor = MinScenePTSFactor
+	} else if ptsFactor > MaxScenePTSFactor {
+		ptsFactor = MaxScenePTSFactor
+	}
+	var b strings.Builder
+	b.WriteString(baseScale)
+	fmt.Fprintf(&b, ",setpts=%.4f*PTS", ptsFactor)
+	eff := src * ptsFactor
+	if eff < target-0.05 {
+		fmt.Fprintf(&b, ",tpad=stop_mode=clone:stop_duration=%.3f", target-eff)
+	}
+	fmt.Fprintf(&b, ",trim=duration=%.3f,setpts=PTS-STARTPTS", target)
+	return b.String()
+}
+
+// deriveFFprobeBinary resolves the sibling ffprobe executable from ffmpegBin.
+// Pre-conditions: ffmpegBin is the configured ffmpeg executable name or path.
+// Post-conditions: returns a sibling ffprobe path when ffmpegBin carries a
+// directory and ends in "ffmpeg", otherwise returns "ffprobe".
+func deriveFFprobeBinary(ffmpegBin string) string {
+	dir := filepath.Dir(ffmpegBin)
+	base := filepath.Base(ffmpegBin)
+	if dir != "." && strings.HasSuffix(strings.ToLower(base), "ffmpeg") {
+		return filepath.Join(dir, base[:len(base)-len("ffmpeg")]+"ffprobe")
+	}
+	return "ffprobe"
+}
+
+// probeClipDuration queries the container duration of path in seconds via ffprobe.
+// Pre-conditions: ctx and runner are non-nil; path is a local media file path.
+// Post-conditions: returns a finite strictly positive duration in seconds on
+// success, or an error when ffprobe fails or emits an unparsable/non-positive value.
+func probeClipDuration(ctx context.Context, runner CommandRunner, ffprobeBin, path string) (float64, error) {
+	if runner == nil {
+		return 0, fmt.Errorf("%w: command runner is nil", ErrInvalidRequest)
+	}
+	if strings.TrimSpace(ffprobeBin) == "" {
+		ffprobeBin = "ffprobe"
+	}
+	stdout, stderr, err := runner.Run(
+		ctx,
+		ffprobeBin,
+		"-v", "error",
+		"-show_entries", "format=duration",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		path,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe %s: %v: %s", path, err, tail(stderr, 256))
+	}
+	raw := strings.TrimSpace(string(stdout))
+	dur, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(dur) || math.IsInf(dur, 0) || dur <= 0 {
+		return 0, fmt.Errorf("ffprobe %s: invalid duration %q", path, raw)
+	}
+	return dur, nil
 }
 
 // tail returns at most the last n bytes of b as a string.

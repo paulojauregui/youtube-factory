@@ -350,8 +350,11 @@ const safeZoneComposition = "Compose every visual_prompt and thumbnail_prompt fo
 //   - The prompt demands ONLY a valid RFC 8259 JSON object with the ShortScript
 //     keys title, hook, scenes, tags, description and thumbnail_prompt, with no
 //     markdown fences and no commentary.
-//   - The prompt states the 5..10 scene, 3..10s per scene and 30..60s total
-//     duration rules, targeting 35..50 seconds.
+//   - The prompt states the 5..10 scene (targeting 6-9), 3..10s per scene and
+//     30..60s total duration rules (targeting 35..50s), plus spoken word budgets
+//     (at most 18 spoken words per scene, targeting 10-16 words / 4-7 seconds
+//     per scene, and at most 130 total spoken words, targeting 80-125 words
+//     across 6-9 scenes).
 //   - The prompt states that hook is at most 3 seconds (at most 9 spoken words)
 //     and must open scenes[0].narration verbatim.
 //   - The prompt states that every scene carries a non-empty visual_prompt and
@@ -377,11 +380,13 @@ func SystemPrompt() string {
 	b.WriteString("}\n")
 	b.WriteString("Hard requirements:\n")
 	b.WriteString("1. title: 3 to 100 characters, no hashtag symbols.\n")
-	fmt.Fprintf(&b, "2. scenes: between %d and %d scenes; each duration_sec between %d and %d; "+
-		"scene_number values start at 1 and increase by exactly 1; the sum of duration_sec must be "+
-		"between %d and %d seconds, and should target %d to %d seconds.\n",
+	fmt.Fprintf(&b, "2. scenes: between %d and %d scenes (target 6-9 scenes); each duration_sec between %d and %d "+
+		"(target 4-7 seconds per scene); scene_number values start at 1 and increase by exactly 1; the sum of duration_sec must be "+
+		"between %d and %d seconds, and should target %d to %d seconds. Spoken word budget: at most %d spoken words per scene "+
+		"(target 10-16 words / 4-7 seconds per scene) and at most %d total spoken words (target 80-125 words across 6-9 scenes).\n",
 		MinScenes, MaxScenes, MinSceneDurationSec, MaxSceneDurationSec,
-		MinTotalDurationSec, MaxTotalDurationSec, 35, 50)
+		MinTotalDurationSec, MaxTotalDurationSec, 35, 50,
+		MaxSceneWords, MaxTotalWords)
 	fmt.Fprintf(&b, "3. hook: at most %.0f second of speech, which is at most %d spoken words, "+
 		"and it must appear verbatim as the opening words of scenes[0].narration.\n",
 		MaxHookDurationSec, int(MaxHookDurationSec*HookWordsPerSecond))
@@ -1215,10 +1220,12 @@ func repairPrompt(cause error) string {
 	} else if cause != nil {
 		fmt.Fprintf(&b, "- %v\n", cause)
 	}
-	fmt.Fprintf(&b, "Remember: %d to %d scenes, duration_sec %d to %d each, total %d to %d seconds, "+
+	fmt.Fprintf(&b, "Remember: %d to %d scenes (target 6-9), duration_sec %d to %d each, total %d to %d seconds, "+
+		"at most %d spoken words per scene (target 10-16 words / 4-7 seconds per scene), "+
+		"at most %d total spoken words (target 80-125 words across 6-9 scenes), "+
 		"hook opens scenes[0].narration verbatim, tags include %s.\n",
 		MinScenes, MaxScenes, MinSceneDurationSec, MaxSceneDurationSec,
-		MinTotalDurationSec, MaxTotalDurationSec, ShortsTag)
+		MinTotalDurationSec, MaxTotalDurationSec, MaxSceneWords, MaxTotalWords, ShortsTag)
 	b.WriteString("Output the JSON object only.")
 	return b.String()
 }

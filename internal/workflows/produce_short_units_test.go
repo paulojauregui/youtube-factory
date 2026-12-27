@@ -526,12 +526,13 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		}
 
 		_, err = cpuActs.CompositeVideoActivity(ctx, CompositeVideoInput{
-			WorkflowID:      wfID,
-			Channel:         newTestChannel(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive),
-			SceneClipS3Keys: []string{clipKey},
-			NarrationS3Key:  narrationKey,
-			SubtitlesS3Key:  subtitlesKey,
-			FinalVersion:    1,
+			WorkflowID:        wfID,
+			Channel:           newTestChannel(config.GatePolicyAutoRender, config.TimeoutActionExpireAndArchive),
+			SceneClipS3Keys:   []string{clipKey},
+			SceneDurationsSec: []float64{5.25},
+			NarrationS3Key:    narrationKey,
+			SubtitlesS3Key:    subtitlesKey,
+			FinalVersion:      1,
 		})
 		var appErr *temporal.ApplicationError
 		require.Error(t, err)
@@ -540,6 +541,11 @@ func TestProduceShort_ActivityUnits(t *testing.T) {
 		require.Equal(t, ErrTypeSafeZoneViolation, appErr.Type())
 		compositeCalls, _ := deps.compositor.counters()
 		require.Equal(t, 1, compositeCalls, "the compositor must have been consulted")
+		deps.compositor.mu.Lock()
+		gotSceneDurations := append([]float64(nil), deps.compositor.LastRequest.SceneDurationsSec...)
+		deps.compositor.mu.Unlock()
+		require.Equal(t, []float64{5.25}, gotSceneDurations, "aligned scene durations must be forwarded to compositor")
+		require.Equal(t, 1800, DefaultVideoTimeoutSec)
 
 		_, err = cpuActs.ReburnSubtitlesActivity(ctx, ReburnSubtitlesInput{
 			WorkflowID:   wfID,
